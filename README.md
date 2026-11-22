@@ -41,11 +41,24 @@ grep -L SUCCESS $P/logs/reco/reco_<cluster>_*.out      # no output = all jobs su
 
 `ana` writes the reco files of the selected inputs to `logs/ana/filelist_<time>.txt` and passes this list to the script (`--filelist`). It does not start while analysis jobs are running, or while a selected file has no reco yet and reco jobs are still in the queue. Reco jobs for files that are not selected do not block it. If reco files are missing, it prints a warning. The analysis runs with `--cut --PID --dist2iWall 5`, like `MuonBackground/FS_26.10/ana_acts`. The results are in `$EOS_BASE/analysis/<production>_cut_.../`, containing `plots.root`, the tables and `plots_*/`.
 
-The script is `analysis/dis-analysis-newmudis.py`, a copy of `MuonBackground/FS_26.10/dis-analysis-git-acts.py`. The helper modules (`selectionsteps`, `dis_surviving_xyzplots`) still come from `MuonBackground`. Compared with the original, these things are changed for the files of the newMuDIS generator:
+The script is `analysis/dis-analysis-newmudis.py`, a copy of `MuonBackground/FS_26.10/dis-analysis-git-acts.py`. The cutflow and the tables come from its own copy `analysis/selectionsteps_newmudis.py` (not `MuonBackground/selectionsteps.py`); the other helper modules (`detector_layout`, ...) still come from `MuonBackground`. Compared with the original, these things are changed for the files of the newMuDIS generator:
 - **DIS vertex:** start point of the last MCTrack with `mother == 0`, i.e. a DIS daughter. `MCTrack[0]` is the incoming muon and starts further upstream. The first daughters can be soft particles of the muon, whose `fW` equals the muon weight.
-- **Weight:** `wDIS · σ · N_A · 1e-27 · n_Spill`. Here `wDIS` is the `fW` of the DIS daughters (= w_mu · ρ · L / N_DIS) taken directly from the file, without recomputing `helium_rhoL`. σ is **1 mb** for now (`SIGMA_DIS_MB`), because `muDIS_xsec` is −1 in the files. So the weights are correct relative to each other, but not yet absolutely normalised.
+- **Weight:** `wDIS · σ · 1e-27 · N_A · SUMW_TOT / SUMW_SAMPLES · n_Spill` (normalisation from A. Magnan). Here `wDIS` is the `fW` of the DIS daughters (= w_mu · ρ · L / N_DIS) taken directly from the file, without recomputing `helium_rhoL`. σ is a placeholder of **0.006 mb** (`SIGMA_DIS_MB`), because `muDIS_xsec` is −1 in these files. `SUMW_TOT = 3.4428233e9` (whole 2018 sample, 1 spill) and `SUMW_SAMPLES = 55814197.2254` (prepareEvents records of the 97 selected files); `SUMW_SAMPLES` is only right for exactly these 97 files, not for `--test` or subsets. Open questions on the weights: `analysis/OPEN_QUESTIONS.md`.
+- **Cutflow** (`selectionsteps_newmudis.py`, selection of A. Magnan, aligned with the neutrino IS selection): DIS in region → has reco candidate → both tracks nDoF>25, χ²/ndf<5, p>1 GeV → both tracks with a TD hit → DOCA<1 cm → fiducial (wall >5 cm, entrance >20 cm, hits in all 4 straw stations) → IP<250 cm → IP<10 cm (semileptonic) or IP<IP(z) (dileptonic) → exactly 1 reco candidate → PID → SBT extrapolation veto (→ mass > 0.15 GeV with `--mass_cut`). Up to the IP cuts, an event passes a cut if any of its candidates passes it and all cuts before it; "exactly 1" then needs `len(Particles) == 1` with that candidate having passed everything. No backfill (`_bf` rows) any more. The efficiency tables (EffPID, EffCuts), the mumu origin counts and `--TestVetos` are removed for now and have to be rebuilt for this cutflow.
+- **Tables:** `Sel.txt`/`SelRaw.txt` (weighted/unweighted) per geometry region of the truth DIS vertex, and `SelMat.txt`/`SelRawMat.txt` with the same steps per generator material label `muDIS_material` (MS, UBT, SBTsens, SBTfr, SSTsens, SSTfr, HE, AIR, HeBalloon, REST), for the cross-check with A. Magnan's truth numbers. DIS events in none of our regions are in neither table; their number per material is noted below the material tables.
 - **Position plots** (`plots_*/<region>_pos.png`): they come from `MuonBackground/detector_layout.py`, not from `MuonBackground/dis_surviving_xyzplots.py`. There the decay volume is drawn fixed at z = −2500…2500 cm (old geometry), and the z axis ends at 3800 cm. `detector_layout.py` reads target, MHS, MS1–MS7, UBT, decay volume with SBT, T1–T4, magnet, TD and calo plane from the geo file. An SND is only drawn if the geometry contains one. In addition, the results folder contains `detector_layout.txt`: z start, z end, length and x/y extent of each component, read from the geo file. To look at the geometry only: `python3 ../MuonBackground/detector_layout.py <geo file> layout.png`.
 - **Input:** searches recursively for `*_rec.root`. The sim file (`X.root`) and the geometry (`geo_X.root`) must be in the same folder.
+
+### Merging the analysed files
+
+`analysis/merge_reco.sh` merges the files of one analysis file list into a single sim/reco/geo triple, e.g. for sharing:
+
+```bash
+analysis/merge_reco.sh full_SBT_reco                        # newest logs/ana/filelist_*.txt -> $EOS_BASE/merged/
+analysis/merge_reco.sh full_SBT_reco <filelist> <outdir>
+```
+
+It writes `muonDis_merged.root` (cbmsim), `muonDis_merged_rec.root` (ship_reco_sim), `geo_muonDis_merged.root` (copy of the first geo file; all 97 are identical) and `filelist.txt`. Sim and reco files are merged in the same order and the script checks that both trees have the same number of entries, because the reco tree is attached as a friend by entry number. Metadata that cannot be summed (`replayFilter`, `FileHeader`, ...) is kept as one ROOT cycle per input file; `replay_sources/<n>/` of all files ends up in one folder and should not be used. For `full_SBT_reco`: 4329 entries in `/eos/user/j/jaweiss/newMuonDIS/full_SBT_reco/merged/`.
 
 ### Checking the input
 
@@ -71,7 +84,11 @@ It writes `files.csv`, `pairs.csv` and `busy_events.csv`. For `full_SBT_reco` (a
 newMuonDIS/
 ├── prod                  the only command you need
 ├── analysis/
-│   └── dis-analysis-newmudis.py   DIS analysis for newMuDIS files
+│   ├── dis-analysis-newmudis.py   DIS analysis for newMuDIS files
+│   ├── selectionsteps_newmudis.py cutflow steps and tables (own copy of MuonBackground/selectionsteps.py)
+│   ├── merge_reco.sh              merge the analysed sim/reco files into one triple
+│   ├── check_inputs.py            compare the two filter runs of the input
+│   └── OPEN_QUESTIONS.md          open questions on weights and counting
 ├── pipeline/
 │   ├── reco.sh/.sub      reco of one input file (ACTS + calo PID)
 │   └── ana.sh/.sub       analysis of one production, one job per channel
@@ -85,7 +102,8 @@ newMuonDIS/
 │   ├── muonDis_..._filtered_rec.root
 │   ├── muonDis_..._filtered_reco.log
 │   └── muonDis_..._filtered.root, geo_muonDis_..._filtered.root   (sim + geo, copied by hand)
-└── analysis/<production>_cut_.../   results of ./prod ana
+├── analysis/<production>_cut_.../   results of ./prod ana (plots.root, Sel*.txt, plots_*/)
+└── merged/               output of analysis/merge_reco.sh
 ```
 
 `reco.sh` does **not** copy sim and geo along; both were copied once by hand from the input. The analysis needs them next to the `_rec.root`.
