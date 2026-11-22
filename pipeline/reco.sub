@@ -1,0 +1,30 @@
+# Filled in by ../prod: PIPELINE, PROD_DIR, FAIRSHIP, BATCH, JOBLIST (lines: input,outdir)
+executable = $(PIPELINE)/reco.sh
+# not "input": that is a submit command (stdin file), condor would try to transfer the EOS file
+arguments  = "$(FAIRSHIP) $(infile) $(outdir)"
+
+initialdir = $(PROD_DIR)/logs/reco
+output     = reco_$(Cluster)_$(Process).out
+error      = reco_$(Cluster)_$(Process).err
+log        = reco_$(Cluster).log
+batch_name = $(BATCH)
+
+notify_user  = jasmin.weiss@student.hu-berlin.de
+notification = Error
+
+# ~40 events per file, reco only
+request_CPUs   = 1
+request_memory = 4 GB
+request_disk   = 2 GB
+
++JobFlavour = "workday"
+
+on_exit_remove = (ExitBySignal == False) && (ExitCode == 0)
+max_retries    = 3
+requirements   = (OpSysAndVer =?= "AlmaLinux9") && (Machine =!= LastRemoteHost)
++REQUIRED_OS   = "AlmaLinux9"
+
+# caps how many jobs run at once, so the AFS-hosted FairShip workspace is not hit by all jobs simultaneously
+max_materialize = 200
+
+queue infile,outdir from $(JOBLIST)

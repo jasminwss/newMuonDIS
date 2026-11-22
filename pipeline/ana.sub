@@ -1,0 +1,26 @@
+# Filled in by ../prod: PIPELINE, PROD_DIR, FAIRSHIP, SCRIPT, FILELIST, OUTDIR, TAG, BATCH, CHANNELS, EXTRA (optional)
+executable = $(PIPELINE)/ana.sh
+arguments  = "$(FAIRSHIP) $(SCRIPT) $(FILELIST) $(OUTDIR) $(TAG) $(CHANNEL) $(EXTRA)"
+
+initialdir = $(PROD_DIR)/logs/ana
+output     = ana_$(CHANNEL)_$(Cluster).out
+error      = ana_$(CHANNEL)_$(Cluster).err
+log        = ana_$(Cluster).log
+batch_name = $(BATCH)
+
+notify_user  = jasmin.weiss@student.hu-berlin.de
+notification = Error
+
+# same resources as MuonBackground/FS_26.10/ana_acts
+request_CPUs   = 1
+request_memory = 8 GB
+request_disk   = 5 GB
+
++JobFlavour = "tomorrow"
+
+on_exit_remove = (ExitBySignal == False) && (ExitCode == 0)
+max_retries    = 2
+requirements   = (OpSysAndVer =?= "AlmaLinux9") && (Machine =!= LastRemoteHost)
++REQUIRED_OS   = "AlmaLinux9"
+
+queue CHANNEL in ($(CHANNELS))

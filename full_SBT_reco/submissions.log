@@ -1,0 +1,9 @@
+2026-11-20 19:23:52  reco   cluster=13208273  mode=full jobs=190  branch=latest commit=c29d044f3
+2026-11-20 19:26:34  reco   cluster=13208289  mode=full jobs=190  branch=latest commit=c29d044f3
+2026-11-20 21:30:58  ana    cluster=13208652  channels=partialreco,fullreco files=95 list=filelist_20261120_213054.txt test=true  branch=latest commit=c29d044f3 script=2223c537
+2026-11-20 21:45:01  ana    cluster=13208660  channels=partialreco,fullreco files=96 list=filelist_20261120_214455.txt test=true  branch=latest commit=c29d044f3 script=ae1d31fd
+2026-11-20 21:56:42  ana    cluster=13208667  channels=partialreco,fullreco files=96 list=filelist_20261120_215636.txt test=true  branch=latest commit=c29d044f3 script=3c0a837b
+2026-11-20 22:02:57  ana    cluster=13208668  channels=partialreco,fullreco files=96 list=filelist_20261120_220247.txt test=true  branch=latest commit=c29d044f3 script=d5ae9258
+2026-11-20 22:40:14  ana    cluster=13208848  channels=partialreco,fullreco files=96 list=filelist_20261120_224009.txt test=true  branch=latest commit=c29d044f3 script=08fbba8e
+2026-11-22 09:55:12  ana    cluster=13214355  channels=partialreco,fullreco files=97 list=filelist_20261122_095508.txt test=false  branch=latest commit=c29d044f3 script=ae1d3259
+2026-11-22 12:08:59  ana    cluster=13214362  channels=partialreco,fullreco files=97 list=filelist_20261122_120857.txt test=true  branch=latest commit=c29d044f3 script=584d9355

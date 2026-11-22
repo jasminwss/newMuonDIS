@@ -1,30 +1,24 @@
 #!/bin/bash
-# Single entry point for all 2026 muon productions, see README.md.
-#   ./prod status                                    overview of all productions
-#   ./prod <production> check                        is its FairShip ready to run?
-#   ./prod <production> muonback short|test500|full  step 1: MuonBack simulation + reco
-#   ./prod <production> ntuple <cluster>             step 2: select muons from a MuonBack cluster
-#   ./prod <production> dis <cluster>                step 3: DIS for the selected muons
-# Add --dry-run to the last three to see what would be submitted, without submitting.
+# Single entry point for the new muon DIS productions, see README.md.
+#   ./prod status                          overview of all productions
+#   ./prod <production> check              is its FairShip ready to run?
+#   ./prod <production> reco short|full    reconstruct the input files that have no reco file yet (short: 5 of them)
+#   ./prod <production> ana [partialreco|fullreco]   DIS analysis of the reco files (default: both channels)
+# Add --dry-run to reco and ana to see what would be submitted, without submitting.
+# Add --test to ana for a test on the reco files that exist (script stops early, see testing_code), even while reco jobs still run.
 set -euo pipefail
 shopt -s nullglob
 
 ROOT=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 PIPELINE=$ROOT/pipeline
-
-# DIS statistics, the same for all productions.
-SBT_MUONS_PER_JOB=10
-SBT_DIS_PER_MUON=100
-TR_MUONS_PER_JOB=1
-TR_DIS_PER_MUON=1000
+SHORT_JOBS=5
 
 DRY_RUN=false
+TEST=false
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 usage() { sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1; }
 productions() { local c; for c in "$ROOT"/*/config.sh; do basename "$(dirname "$c")"; done; }
-count() { find -H "$1" -mindepth 2 -maxdepth 2 -name "$2" 2>/dev/null | wc -l; }
-job_folders() { find -H "$1" -mindepth 1 -maxdepth 1 -type d -name 'job_*' | wc -l; }
 
 load_config() {
     NAME=$1
@@ -32,14 +26,41 @@ load_config() {
     [ -f "$PROD_DIR/config.sh" ] || die "unknown production '$NAME', available: $(productions | tr '\n' ' ')"
     # shellcheck source=/dev/null
     source "$PROD_DIR/config.sh"
-    MUONBACK_BASE=$EOS_BASE/MuonBack
-    DIS_BASE=$EOS_BASE/MuonDIS
+    BATCH=newMuonDIS_$NAME
+    ANA_BATCH=newMuonDIS_${NAME}_ana
+    ANA_SCRIPT=$ROOT/analysis/dis-analysis-newmudis.py
+    ANA_OUT=$EOS_BASE/analysis
+}
+
+inputs() {  # input sim files, one per line; with INPUT_SELECT only those whose .json matches that jq filter
+    local f
+    if [ -z "${INPUT_SELECT:-}" ]; then
+        for f in $INPUT_BASE/$INPUT_PATTERN; do echo "$f"; done
+        return
+    fi
+    local jsons=($INPUT_BASE/${INPUT_PATTERN%.root}.json)
+    [ "${#jsons[@]}" -gt 0 ] || return 0
+    jq -r "select($INPUT_SELECT) | input_filename" "${jsons[@]}" | sed 's/\.json$/.root/' \
+        | while read -r f; do [ -f "$f" ] && echo "$f"; done
+}
+outdir_of() { local rel=${1#"$INPUT_BASE"/}; echo "$EOS_BASE/$(dirname "$rel")"; }
+rec_of() { local n; n=$(basename "$1"); echo "$(outdir_of "$1")/${n%.root}_rec.root"; }
+queued() {  # [batch] jobs of this production in the queue; condor_q fails now and then, so retry
+    local batch=${1:-$BATCH} out try
+    for try in 1 2 3; do
+        if out=$(condor_q -constraint "JobBatchName == \"$batch\"" -af ProcId 2> /dev/null); then
+            [ -z "$out" ] && echo 0 || wc -l <<< "$out"
+            return
+        fi
+        sleep 2
+    done
+    echo "?"
 }
 
 ok()  { printf '  ok    %s\n' "$1"; }
 bad() { printf '  FAIL  %s\n' "$1"; CHECK_FAILED=true; }
 
-# Everything a job needs from the FairShip worktree of this production.
+# Everything a job needs from the FairShip worktree of this production, and the input.
 check() {
     CHECK_FAILED=false
     git -C "$FAIRSHIP" rev-parse --git-dir > /dev/null 2>&1 || { bad "$FAIRSHIP is not a git worktree"; return 1; }
@@ -52,30 +73,26 @@ check() {
     dirty=$(git -C "$FAIRSHIP" status --porcelain | grep -v ' pixi.lock$' || true)
     if [ -z "$dirty" ]; then ok "no uncommitted changes"; else bad "uncommitted changes, the commit in the logs would not describe the jobs: $(echo "$dirty" | awk '{print $2}' | tr '\n' ' ')"; fi
 
-    if git -C "$FAIRSHIP" merge-base --is-ancestor muondis-fix HEAD 2> /dev/null; then ok "contains muondis-fix"; else bad "does not contain muondis-fix (muonDIS helpers would break)"; fi
-
     if grep -q caloScoringPlanePID "$FAIRSHIP/macro/ShipReco.py" && [ -f "$FAIRSHIP/geometry/caloScoringPlane_pid_provided.yaml" ]; then
         ok "calo PID available"
     else
         bad "no calo PID (--caloScoringPlanePID or the yaml file missing)"
     fi
 
-    # the pipeline runs ShipReco.py with --trackFitter acts
-    if grep -q '"acts"' "$FAIRSHIP/macro/ShipReco.py" && [ -e "$FAIRSHIP/build/lib/libShipActsTracking.so" ]; then
+    local lib=$FAIRSHIP/build/lib/libShipActsTracking.so newer
+    if grep -q '"acts"' "$FAIRSHIP/macro/ShipReco.py" && [ -e "$lib" ]; then
         ok "ACTS track fitter available"
+        # any C++ source changed after the build (e.g. after a checkout or pull)?
+        newer=$(find "$FAIRSHIP" \( -path "$FAIRSHIP/build" -o -path "$FAIRSHIP/.pixi" -o -path "$FAIRSHIP/.git" \) -prune \
+            -o \( -name '*.cxx' -o -name '*.cc' -o -name '*.h' \) -newer "$lib" -print -quit 2> /dev/null)
+        if [ -z "$newer" ]; then ok "build is newer than the sources"; else bad "build is older than ${newer#"$FAIRSHIP"/} -> pixi cvmfs build"; fi
     else
-        bad "no ACTS track fitter (--trackFitter acts or build/lib/libShipActsTracking.so missing)"
+        bad "no ACTS track fitter (--trackFitter acts or build/lib/libShipActsTracking.so missing) -> pixi cvmfs build"
     fi
 
-    local lib=$FAIRSHIP/build/lib/libveto.so src stale=""
-    if [ -e "$lib" ]; then
-        for src in "$FAIRSHIP/veto/veto.cxx" "$FAIRSHIP/veto/veto.h"; do
-            [ "$src" -nt "$lib" ] && stale="$stale $(basename "$src")"
-        done
-        if [ -z "$stale" ]; then ok "build is newer than the geometry"; else bad "build is older than:$stale -> pixi cvmfs build"; fi
-    else
-        bad "not built -> pixi cvmfs build"
-    fi
+    local n
+    n=$(inputs | wc -l)
+    if [ "$n" -gt 0 ]; then ok "$n input files in $INPUT_BASE${INPUT_SELECT:+ (selected by .json: $INPUT_SELECT)}"; else bad "no input files $INPUT_BASE/$INPUT_PATTERN${INPUT_SELECT:+ with $INPUT_SELECT}"; fi
 
     [ "$CHECK_FAILED" = false ]
 }
@@ -84,135 +101,156 @@ require_ready() {
     check > /dev/null || { check || true; die "$NAME is not ready, nothing was submitted"; }
 }
 
-submit() {  # submit <step> <sub file> <description> VAR=VALUE...
-    local step=$1 sub=$2 description=$3
-    shift 3
-    mkdir -p "$PROD_DIR/logs/$step"
-    local vars=(PIPELINE="$PIPELINE" PROD_DIR="$PROD_DIR" FAIRSHIP="$FAIRSHIP" "$@")
+cmd_reco() {
+    local mode=${1:-} limit
+    case $mode in
+        short) limit=$SHORT_JOBS ;;
+        full) limit=999999999 ;;
+        *) die "choose short ($SHORT_JOBS jobs) or full" ;;
+    esac
+    require_ready
+    local active
+    active=$(queued)
+    [ "$active" != "?" ] || die "condor_q failed 3 times, cannot tell whether jobs of $BATCH are still running, try again"
+    [ "$active" -eq 0 ] || die "$active jobs of $BATCH are still in the queue, wait until they are done"
 
+    # job list: the inputs without reco file, as input,outdir
+    mkdir -p "$PROD_DIR/logs/reco"
+    local joblist=$PROD_DIR/logs/reco/joblist_$(date +%Y%m%d_%H%M%S).txt total=0 done=0 n=0 f
+    : > "$joblist"
+    while read -r f; do
+        total=$((total + 1))
+        if [ -f "$(rec_of "$f")" ]; then done=$((done + 1)); continue; fi
+        [ "$n" -lt "$limit" ] || continue
+        echo "$f,$(outdir_of "$f")" >> "$joblist"
+        n=$((n + 1))
+    done < <(inputs)
+    echo "$NAME: $total input files, $done already reconstructed, submitting $n ($mode)"
+    [ "$n" -gt 0 ] || { rm -f "$joblist"; return; }
+
+    local vars=(PIPELINE="$PIPELINE" PROD_DIR="$PROD_DIR" FAIRSHIP="$FAIRSHIP" BATCH="$BATCH" JOBLIST="$joblist")
     if [ "$DRY_RUN" = true ]; then
-        echo "--- dry run: $step, $description"
-        condor_submit -dry-run - "$sub" "${vars[@]}" 2> /dev/null \
-            | grep -E '^(Args|Arguments|Cmd|Iwd|JobFlavour|TotalSubmitProcs|Out) ?=' | sort -u | head -12 || true
+        echo "--- dry run, first jobs:"
+        head -3 "$joblist"
+        condor_submit -dry-run - "$PIPELINE/reco.sub" "${vars[@]}" 2> /dev/null \
+            | grep -E '^(Arguments|Cmd|Iwd|JobFlavour|RequestMemory|TotalSubmitProcs) ?=' | sort -u | head -10 || true
+        rm -f "$joblist"
+        return
+    fi
+
+    # create the output folders here, not in hundreds of jobs at once (mkdir race on EOS)
+    cut -d, -f2 "$joblist" | sort -u | xargs mkdir -p || echo "WARNING: could not create all output folders, the jobs will try themselves"
+
+    local output cluster
+    output=$(condor_submit "$PIPELINE/reco.sub" "${vars[@]}") || { echo "$output"; die "condor_submit failed"; }
+    echo "$output"
+    cluster=$(grep -oP 'submitted to cluster \K[0-9]+' <<< "$output")
+    printf '%s  %-6s cluster=%-9s mode=%s jobs=%s  branch=%s commit=%s\n' "$(date '+%F %T')" reco "$cluster" "$mode" "$n" \
+        "$BRANCH" "$(git -C "$FAIRSHIP" rev-parse --short HEAD)" >> "$PROD_DIR/submissions.log"
+    echo "Output: $EOS_BASE   Progress: ./prod status"
+}
+
+missing_count() { local f m=0; while read -r f; do [ -f "$(rec_of "$f")" ] || m=$((m + 1)); done < <(inputs); echo "$m"; }
+
+cmd_ana() {
+    local channels=${1:-"partialreco fullreco"} c
+    for c in $channels; do
+        [ "$c" = partialreco ] || [ "$c" = fullreco ] || die "unknown channel '$c', choose partialreco or fullreco"
+    done
+    require_ready
+    [ -f "$ANA_SCRIPT" ] || die "analysis script missing: $ANA_SCRIPT"
+
+    local active missing total
+    active=$(queued "$ANA_BATCH")
+    [ "$active" != "?" ] || die "condor_q failed 3 times, try again"
+    [ "$active" -eq 0 ] || die "$active analysis jobs of $NAME are still in the queue"
+
+    # the analysis gets exactly the reco files of the selected inputs (INPUT_SELECT), as a list
+    mkdir -p "$PROD_DIR/logs/ana"
+    local filelist=$PROD_DIR/logs/ana/filelist_$(date +%Y%m%d_%H%M%S).txt f rec
+    total=0
+    : > "$filelist"
+    while read -r f; do
+        total=$((total + 1))
+        rec=$(rec_of "$f")
+        [ -f "$rec" ] && echo "$rec" >> "$filelist"
+    done < <(inputs)
+    missing=$((total - $(wc -l < "$filelist")))
+    if [ "$TEST" = true ]; then
+        [ -s "$filelist" ] || { rm -f "$filelist"; die "no reco file yet, nothing to test"; }
+        echo "TEST: the script stops after the files allowed by --test (see 'testing_code and files >' in the script) of $((total - missing)) reco files, output to $ANA_OUT/test_/${NAME}_cut_..."
+    elif [ "$missing" -gt 0 ]; then
+        # reco jobs of inputs that are not selected (e.g. the older filter run) do not block the analysis
+        active=$(queued "$BATCH")
+        [ "$active" != "?" ] || die "condor_q failed 3 times, try again"
+        [ "$active" -eq 0 ] || { rm -f "$filelist"; die "$missing selected files have no reco file yet and $active reco jobs are in the queue, wait for them"; }
+        echo "WARNING: $missing of $total input files have no reco file, the analysis runs without them (./prod $NAME reco full first?)"
+    fi
+    echo "$NAME: analysis of $((total - missing)) reco files${INPUT_SELECT:+ (inputs selected by .json: $INPUT_SELECT)}, channels: $channels"
+
+    local vars=(PIPELINE="$PIPELINE" PROD_DIR="$PROD_DIR" FAIRSHIP="$FAIRSHIP" SCRIPT="$ANA_SCRIPT" FILELIST="$filelist"
+        OUTDIR="$ANA_OUT" TAG="${NAME}_" BATCH="$ANA_BATCH" CHANNELS="$channels")
+    [ "$TEST" = true ] && vars+=(EXTRA="--test")
+    if [ "$DRY_RUN" = true ]; then
+        echo "--- dry run, file list: $(head -1 "$filelist") ..."
+        condor_submit -dry-run - "$PIPELINE/ana.sub" "${vars[@]}" 2> /dev/null \
+            | grep -E '^(Arguments|Cmd|Iwd|JobFlavour|RequestMemory) ?=' || true
+        rm -f "$filelist"
         return
     fi
 
     local output cluster
-    output=$(condor_submit "$sub" "${vars[@]}") || { echo "$output"; die "condor_submit failed"; }
+    output=$(condor_submit "$PIPELINE/ana.sub" "${vars[@]}") || { echo "$output"; die "condor_submit failed"; }
     echo "$output"
     cluster=$(grep -oP 'submitted to cluster \K[0-9]+' <<< "$output")
-    SUBMITTED_CLUSTER=$cluster
-    printf '%s  %-8s cluster=%-9s %s  branch=%s commit=%s\n' "$(date '+%F %T')" "$step" "$cluster" "$description" \
-        "$BRANCH" "$(git -C "$FAIRSHIP" rev-parse --short HEAD)" >> "$PROD_DIR/submissions.log"
+    printf '%s  %-6s cluster=%-9s channels=%s files=%s list=%s test=%s  branch=%s commit=%s script=%s\n' "$(date '+%F %T')" ana "$cluster" \
+        "$(tr ' ' , <<< "$channels")" "$((total - missing))" "$(basename "$filelist")" "$TEST" "$BRANCH" \
+        "$(git -C "$FAIRSHIP" rev-parse --short HEAD)" "$(md5sum < "$ANA_SCRIPT" | cut -c1-8)" >> "$PROD_DIR/submissions.log"
+    echo "Output: $ANA_OUT/${NAME}_cut_.../   Progress: ./prod status"
 }
 
-cmd_muonback() {
-    local list=${1:-}
-    local joblist=$PIPELINE/jobs/$list.txt
-    if [ -z "$list" ] || [ ! -f "$joblist" ]; then
-        die "choose a job list: $(cd "$PIPELINE/jobs" && ls | sed 's/\.txt$//' | tr '\n' ' ')"
-    fi
-    require_ready
-    submit muonback "$PIPELINE/muonback.sub" "jobs=$list" MUONBACK_BASE="$MUONBACK_BASE" JOBLIST="$joblist"
-    [ "$DRY_RUN" = true ] && return
-    # Create the parent the jobs share, so they only create their own job_<n>/ (mkdir race on EOS, see muonback.sh).
-    # The cluster number only exists after submitting, but jobs take minutes to start. Do not use hold + condor_release
-    # instead: with max_materialize, jobs materialized after the release would come up held as well.
-    mkdir -p "$MUONBACK_BASE/$SUBMITTED_CLUSTER" || echo "WARNING: could not create $MUONBACK_BASE/$SUBMITTED_CLUSTER, the jobs will try themselves"
-    echo "Output: $MUONBACK_BASE/$SUBMITTED_CLUSTER   Next: ./prod $NAME ntuple $SUBMITTED_CLUSTER"
-}
-
-cmd_ntuple() {
-    local cluster=${1:-}
-    [ -n "$cluster" ] || die "which MuonBack cluster? Available: $(ls "$MUONBACK_BASE" 2> /dev/null | tr '\n' ' ')"
-    local muonback_dir=$MUONBACK_BASE/$cluster outdir=$DIS_BASE/$cluster
-    [ -d "$muonback_dir" ] || die "no MuonBack output $muonback_dir"
-    require_ready
-
-    local active
-    active=$(condor_q "$cluster" -af ProcId 2> /dev/null | wc -l)
-    [ "$active" -eq 0 ] || die "MuonBack cluster $cluster still has $active jobs in the queue"
-    [ ! -e "$outdir/muonsProduction_wsoft_SBT.root" ] || die "nTuples already exist in $outdir, move them away to redo them"
-
-    local folders sims
-    folders=$(job_folders "$muonback_dir")
-    sims=$(count "$muonback_dir" 'sim_*.root')
-    echo "MuonBack $cluster: $sims sim files in $folders job folders"
-    [ "$sims" -eq "$folders" ] || echo "WARNING: $((folders - sims)) job folders have no sim file, those jobs are not in the nTuples"
-    [ "$sims" -gt 0 ] || die "no sim files in $muonback_dir"
-
-    submit ntuple "$PIPELINE/ntuple.sub" "muonback=$cluster files=$sims" MUONBACK_DIR="$muonback_dir" OUTDIR="$outdir"
-    [ "$DRY_RUN" = true ] || echo "Output: $outdir   Next: ./prod $NAME dis $cluster"
-}
-
-entries() {  # number of selected muons from a nTuple log
-    grep -m1 'Total number of entries' "$1" | awk '{print $NF}' || true
-}
-
-submit_dis_sample() {  # <dis dir> <cluster> <sample> <muons per job> <DIS per muon>
-    local dir=$1 cluster=$2 sample=$3 per_job=$4 per_muon=$5 n njobs
-    n=$(entries "$dir/ntuple_$sample.log")
-    [[ "$n" =~ ^[0-9]+$ ]] || die "cannot read the number of muons from $dir/ntuple_$sample.log"
-    if [ "$n" -eq 0 ]; then
-        echo "$sample: 0 muons, nothing to submit"
-        return
-    fi
-    njobs=$(((n + per_job - 1) / per_job))
-    echo "$sample: $n muons -> $njobs jobs ($per_job muons x $per_muon DIS)"
-    # Create the parent the jobs share, so they only create their own job_<n>/ (mkdir race on EOS, see dis.sh).
-    if [ "$DRY_RUN" != true ]; then
-        mkdir -p "$dir/$sample" || die "cannot create $dir/$sample, nothing was submitted for $sample"
-    fi
-    submit dis "$PIPELINE/dis.sub" "muonback=$cluster sample=$sample muons=$n jobs=$njobs" \
-        DIS_DIR="$dir" SAMPLE="$sample" MUONS_PER_JOB="$per_job" DIS_PER_MUON="$per_muon" NJOBS="$njobs"
-}
-
-cmd_dis() {
-    local cluster=${1:-}
-    [ -n "$cluster" ] || die "which MuonBack cluster? Available: $(ls "$DIS_BASE" 2> /dev/null | tr '\n' ' ')"
-    local dir=$DIS_BASE/$cluster sample
-    for sample in SBT Tr; do
-        [ -f "$dir/ntuple_$sample.log" ] || die "no $dir/ntuple_$sample.log, first run: ./prod $NAME ntuple $cluster"
-    done
-    require_ready
-    submit_dis_sample "$dir" "$cluster" SBT "$SBT_MUONS_PER_JOB" "$SBT_DIS_PER_MUON"
-    submit_dis_sample "$dir" "$cluster" Tr "$TR_MUONS_PER_JOB" "$TR_DIS_PER_MUON"
-    [ "$DRY_RUN" = true ] || echo "Output: $dir/{SBT,Tr}/job_*   Progress: ./prod status"
-}
-
-dis_progress() {  # <dis dir> <sample> <muons per job>
-    local n
-    n=$(entries "$1/ntuple_$2.log")
-    printf '%s %s muons, reco %s/%s jobs' "$2" "$n" "$(count "$1/$2" 'reco_*.root')" "$(((n + $3 - 1) / $3))"
+failed_logs() {  # <step> <cluster>: finished logs of that cluster without SUCCESS
+    grep -L SUCCESS "$PROD_DIR/logs/$1/$1"_*"$2"*.out 2> /dev/null | wc -l || true
 }
 
 cmd_status() {
-    local name dir cluster commit state
+    local name commit state total missing last failed cluster
     for name in $(productions); do
         load_config "$name"
         commit=$(git -C "$FAIRSHIP" rev-parse --short HEAD 2> /dev/null || echo '?')
         if check > /dev/null 2>&1; then state=ready; else state="NOT READY -> ./prod $name check"; fi
-        printf '%-18s %s @ %s  %s\n' "$name" "$BRANCH" "$commit" "$state"
+        printf '%-16s %s @ %s  %s\n' "$name" "$BRANCH" "$commit" "$state"
 
-        local dirs=("$MUONBACK_BASE"/*/)
-        [ "${#dirs[@]}" -gt 0 ] || { echo "    no MuonBack yet"; continue; }
-        for dir in "${dirs[@]}"; do
-            cluster=$(basename "$dir")
-            printf '    %s: MuonBack reco %s/%s jobs' "$cluster" "$(count "$dir" 'reco_*.root')" "$(job_folders "$dir")"
-            if [ -f "$DIS_BASE/$cluster/ntuple_SBT.log" ]; then
-                printf ' | %s | %s' "$(dis_progress "$DIS_BASE/$cluster" SBT "$SBT_MUONS_PER_JOB")" \
-                    "$(dis_progress "$DIS_BASE/$cluster" Tr "$TR_MUONS_PER_JOB")"
-            else
-                printf ' | no nTuples yet'
-            fi
-            echo
-        done
+        total=$(inputs | wc -l)
+        missing=$(missing_count)
+        printf '    reco %s/%s files, %s jobs in the queue\n' "$((total - missing))" "$total" "$(queued "$BATCH")"
+        last=$(grep '  reco ' "$PROD_DIR/submissions.log" 2> /dev/null | tail -1 || true)
+        if [ -n "$last" ]; then
+            echo "      last: $last"
+            cluster=$(grep -oP 'cluster=\K[0-9]+' <<< "$last")
+            failed=$(failed_logs reco "$cluster")
+            [ "$failed" -eq 0 ] || echo "      $failed finished logs without SUCCESS: grep -L SUCCESS $NAME/logs/reco/reco_${cluster}_*.out"
+        fi
+
+        local results=("$ANA_OUT"/*/plots.root)
+        printf '    ana  %s result folders in %s, %s jobs in the queue\n' "${#results[@]}" "$ANA_OUT" "$(queued "$ANA_BATCH")"
+        last=$(grep '  ana ' "$PROD_DIR/submissions.log" 2> /dev/null | tail -1 || true)
+        if [ -n "$last" ]; then
+            echo "      last: $last"
+            cluster=$(grep -oP 'cluster=\K[0-9]+' <<< "$last")
+            failed=$(failed_logs ana "$cluster")
+            [ "$failed" -eq 0 ] || echo "      $failed finished logs without SUCCESS: grep -L SUCCESS $NAME/logs/ana/ana_*_${cluster}.out"
+        fi
     done
 }
 
 args=()
 for arg in "$@"; do
-    if [ "$arg" = --dry-run ]; then DRY_RUN=true; else args+=("$arg"); fi
+    case $arg in
+        --dry-run) DRY_RUN=true ;;
+        --test) TEST=true ;;
+        *) args+=("$arg") ;;
+    esac
 done
 set -- "${args[@]+"${args[@]}"}"
 
@@ -228,8 +266,7 @@ step=$2
 shift 2
 case $step in
     check) echo "$NAME: $FAIRSHIP"; check ;;
-    muonback) cmd_muonback "$@" ;;
-    ntuple) cmd_ntuple "$@" ;;
-    dis) cmd_dis "$@" ;;
+    reco) cmd_reco "$@" ;;
+    ana) cmd_ana "$@" ;;
     *) usage ;;
 esac

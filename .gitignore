@@ -1,3 +1,5 @@
 logs/
 *.cc
 *.root
+*.part
+__pycache__/
