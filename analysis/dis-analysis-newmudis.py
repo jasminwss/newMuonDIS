@@ -19,13 +19,11 @@ import numpy as np
 import ROOT, os, sys, glob
 # shared modules (selectionsteps, vertexeff) are the ones of MuonBackground; xyz plots from detector_layout.py (also in MuonBackground)
 sys.path.insert(0, '/afs/cern.ch/work/j/jaweiss/private/MuonBackground')
-import geomGeant4
-import shipRoot_conf  # loads libgenfit2 + headers (GenFit 02-03-00 has no rootmap/PCM)
-from shipTrackAccess import track_info, uses_acts  # fitter-agnostic access to RecoTracks (ACTS) / FitTracks (GenFit)
+import shipRoot_conf  # loads the FairShip/Pythia libraries (and GenFit, still needed by some FairShip classes)
+from shipTrackAccess import track_info, uses_acts  # ACTS RecoTracks only (reco with --trackFitter acts)
 from argparse import ArgumentParser
 from collections import defaultdict, Counter
 from tabulate import tabulate
-from ShipGeoConfig import AttrDict
 
 import detector_layout as xyzplots  # MuonBackground/detector_layout.py: layout from the geo file
 import selectionsteps_newmudis as selectionsteps  # own copy next to this script: cutflow of A. Magnan, no backfill
@@ -155,8 +153,6 @@ pdg_name_map = { #maps PDG codes to names for common particles
     -2112: 'nbar',
 } 
 xyz_groups = {}
-_genfit_field_ready = False
-actsMode = False  # set per input file in Main_function
 
 # ---------- setting up test option ----------#
 if options.testing_code:
@@ -238,7 +234,6 @@ else:
     raise RuntimeError("Unknown channel!")
 
 # ---------- load geometry ----------#
-fairship = ROOT.gSystem.Getenv("FAIRSHIP")
 # decay vessel z is taken from ShipGeo.decayVolume (geofile), not from geometry/veto_config_helium.yaml:
 # its z0 (-2478 cm) is stale from the old geometry centred at z=0 and not used by FairShip to build the vessel
 
@@ -586,8 +581,8 @@ def candidate_cuts_passed(event, part, sgeo, ShipGeo):
     d1, d2 = part.GetDaughter(0), part.GetDaughter(1)
 
     def good(t):
-        st = fit_status(event, t)
-        return int(round(st.getNdf())) > 25 and st.getChi2() / st.getNdf() < 5 and fit_mom_mag(event, t) > 1
+        st = track_fit(event, t)
+        return int(round(st.ndf)) > 25 and st.chi2 / st.ndf < 5 and fit_mom_mag(event, t) > 1
 
     cuts = (
         lambda: good(d1) and good(d2),                              # 2 nDoF>25 & chi2/ndf<5 & p>1GeV
@@ -693,51 +688,10 @@ def UBT_decision(event): # not yet used
         veto=False 
     return veto, nHits
 
-#### functions to call before vetos can be implemented 
-# module globals
-_genfit_field_ready = False
-_field_maker = None
-_genfit_bfield = None
-
-def initial_AnalysisContext(ShipGeo):
-    global _genfit_field_ready, _field_maker, _genfit_bfield
-    if _genfit_field_ready:
-        return
-    # keep the field map stored in the geofile (= the one used in simulation); path is relative,
-    # FairShip prepends $VMCWORKDIR itself
-    if getattr(ShipGeo.Bfield, "fieldMap", None):
-        print(f"Using field map from geofile: {ShipGeo.Bfield.fieldMap}")
-    else:
-        ShipGeo.Bfield.fieldMap = "files/2026_09_28_SHiP_SpectrometerField_ECN3_MgB2.root"
-        print(f"WARNING: no field map in geofile, using fallback: {ShipGeo.Bfield.fieldMap}")
-    # addVMCFields resolves relative file paths via $VMCWORKDIR; point it to FairShip so
-    # 'files/MainSpectrometerField.root' resolves correctly instead of landing in FairRoot examples.
-    os.environ['VMCWORKDIR'] = fairship
-    # MuonDIS geofiles don't include EmuMagnet; addVMCFields accesses it without a hasattr guard.
-    if not hasattr(ShipGeo, 'EmuMagnet'):
-        ShipGeo.EmuMagnet = AttrDict({'MagneticField': False})
-    _field_maker = geomGeant4.addVMCFields(ShipGeo, '', True, withVirtualMC=False)
-
-    geoMat = ROOT.genfit.TGeoMaterialInterface()
-    ROOT.genfit.MaterialEffects.getInstance().init(geoMat)
-    ROOT.SetOwnership(geoMat, False)  # genfit::MaterialEffects singleton takes ownership (as in macro/ShipAna.py);
-                                      # otherwise Python deletes it on return -> segfault in MaterialEffects::stepper
-    _genfit_bfield = ROOT.genfit.FairShipFields()
-    _genfit_bfield.setField(_field_maker.getGlobalField())
-    field_mgr = ROOT.genfit.FieldManager.getInstance()
-    field_mgr.init(_genfit_bfield)
-
-    _genfit_field_ready = True
-
 def dileptonic_ip_tresh(part_vtx, ShipGeo):
     z = part_vtx.Z()
     z_entrance = ShipGeo.decayVolume.z0
     z_exit = z_entrance + ShipGeo.decayVolume.length # He balloon ends at z0 + length (8327 cm)
-    #dileptonic_ip_tresh(z) = m * z + b = -240 / (z_entrance - z_exit) * z + b = -240 / (z_entrance - z_exit) * z + 10 + 240 / (z_entrance - z_exit) * z_entrance
-    #dileptonic_ip_tresh(z_entrance) = 10 = m * z_entrance + b
-    #dileptonic_ip_tresh(z_exit) = 250 = m * z_exit + b
-    #dileptonic_ip_tresh(z_entrance) - dileptonic_ip_tresh(z_exit) = -240 = m * (z_entrance - z_exit) => -240 / (z_entrance - z_exit) = m
-    #dileptonic_ip_tresh(z_entrance) =  -240 / (z_entrance - z_exit) * z_entrance + b = 10 => 10 + 240 / (z_entrance - z_exit) * z_entrance = b
     return -240 / (z_entrance - z_exit) * z + 10 + 240 / (z_entrance - z_exit) * z_entrance
 
 def slice_function(z, ShipGeo):
@@ -778,32 +732,21 @@ def z_SBTcell(Zlayer): # currently not used
     return z_pos
 
 
-# ---------- fitter-agnostic track access (ACTS: RecoTracks, GenFit: FitTracks) ----------#
-class _FitQuality:
-    """Mimics the two genfit FitStatus getters used below, filled from track_info."""
-    def __init__(self, info):
-        self._info = info
-    def getNdf(self):
-        return self._info.ndf
-    def getChi2(self):
-        return self._info.chi2
-
-def fit_tracks(event):
-    return event.RecoTracks if actsMode else event.FitTracks
-
-def fit_status(event, idx):
-    return _FitQuality(track_info(fit_tracks(event)[idx], actsMode))
+# ---------- track access (ACTS RecoTracks) ----------#
+def track_fit(event, idx):
+    """TrackInfo (ndf, chi2, mom, ...) of fitted track idx."""
+    return track_info(event.RecoTracks[idx], True)
 
 def fit_mom_mag(event, idx):
-    mom = track_info(fit_tracks(event)[idx], actsMode).mom
+    mom = track_fit(event, idx).mom
     return mom.Mag() if mom is not None else 0.0
 
 def extrapolateTrackToSBT_acts(event, fitIndex, tol_cm=320.0, Digi_SBTHits=None):
     """
-    ACTS counterpart of extrapolateTrackToSBT. There is no GenFit RK propagator for ACTS tracks, so the
-    SBT hit linked to the track in reco (VetoHitOnTrack, closest SBT hit by DOCA of the ACTS track,
-    entry k belongs to goodTracks[k]) is used; it counts if it lies within tol_cm.
-    Returns (hits, xs, ys, zs) like the GenFit version (no trajectory points).
+    SBT hit of an ACTS track: no extrapolation (there is no RK propagator for ACTS tracks in python), the
+    SBT hit linked to the track in reco is used (VetoHitOnTrack, closest SBT hit by DOCA of the ACTS track,
+    entry k belongs to goodTracks[k]); it counts if it lies within tol_cm.
+    Returns (hits, xs, ys, zs); xs/ys/zs stay empty (no trajectory points).
     """
     good = list(event.goodTracks)
     if fitIndex not in good:
@@ -823,110 +766,9 @@ def extrapolateTrackToSBT_acts(event, fitIndex, tol_cm=320.0, Digi_SBTHits=None)
         return [], [], [], []
     return [hit], [], [], []
 
-def extrapolateTrackToSBT(event, fitIndex, tol_cm=320.0, back_dist_m=60, n_steps=300,Digi_SBTHits=None):
-        """
-        
-        Extrapolate a fitted GenFit track backwards onto SBT.
-        Uniformly sample the trajectory in n_steps, stop when we first enter 
-        any LiSc volume, and then match to the nearest digi hits within the tolerance (tol_cm).
-
-        Returns:
-          best_hits, xs, ys, zs
-        
-        """
-        """
-        if not self.fM:
-            geoMat =  ROOT.genfit.TGeoMaterialInterface()
-            ROOT.genfit.MaterialEffects.getInstance().init(geoMat)
-            bfield = ROOT.genfit.FairShipFields()
-            bfield.setField(self.fieldMaker.getGlobalField())
-            self.fM = ROOT.genfit.FieldManager.getInstance()
-            self.fM.init(bfield)
-
-        """
-        if actsMode:
-            return extrapolateTrackToSBT_acts(event, fitIndex, tol_cm, Digi_SBTHits)
-        track = event.FitTracks[fitIndex]
-        fst = track.getFitStatus() 
-        if not (fst.isFitConverged() and fst.getNdf() > 0): #exclude tracks which do not converge
-            return [], [], [], [] 
-        # get fitted state & build the RK rep
-        fstate = track.getFittedState(0)
-        pos0   = fstate.getPos()
-        mom0   = fstate.getMom()
-        rep    = ROOT.genfit.RKTrackRep(fstate.getPDG())
-        state  = ROOT.genfit.StateOnPlane(rep)
-        rep.setPosMom(state, pos0, mom0)
-
-        nav = ROOT.gGeoManager.GetCurrentNavigator()
-
-        dx, dy, dz = (-mom0.Unit()).X(), (-mom0.Unit()).Y(), (-mom0.Unit()).Z()
-        nav.InitTrack(pos0.X(), pos0.Y(), pos0.Z(), dx, dy, dz)
-
-        back_cm = back_dist_m * 100
-        ds      = -back_cm / float(n_steps)
-        xs = []; ys = []; zs = []
-        predPos = None
-
-        for i in range(n_steps+1):
-            p = state.getPos()
-            xs.append(p.X()); ys.append(p.Y()); zs.append(p.Z())
-
-            node = nav.FindNode(p.X(), p.Y(), p.Z())
-            if node and node.GetName().startswith(("LiSc", "VetoInnerWall", "VetoOuterWall","VetoVerticalRib","VetoLongitRib")):
-                predPos = p
-                predMom = state.getMom()
-                break
-
-            target = p + state.getMom().Unit()*ds
-            try:
-                #rep.extrapolateToPoint(state, target, 0)
-                rep.extrapolateToPoint(state, target, False)
-            except Exception as e:
-                print(f"Exception at step {i}: {e}")
-                break
-
-        # if we never hit LiSc, still push to the first boundary
-        
-        if predPos is None:
-            # reset & do one boundary‐stop propagate
-            rep.setPosMom(state, pos0, mom0)
-            full_target = pos0 + mom0.Unit()*ds*n_steps
-            
-            #rep.extrapolateToPoint(state, full_target, 1)
-            rep.extrapolateToPoint(state, full_target, True)  
-            predPos = state.getPos()
-            predMom = state.getMom()
-            return [], xs, ys, zs
-
-        # match the nearest SBT hits
-        
-        hits_in_tol = []      # will hold tuples of (hit) within the 320 cm of the track 
-        
-        if Digi_SBTHits==None:
-            Digi_SBTHits=event.Digi_SBTHits
-        
-
-        for hit in Digi_SBTHits:
-            
-            if not sbt_cell_fired(event,hit.GetDetectorID()):
-                continue
-            
-            d = (hit.GetXYZ() - predPos).Mag()
-            if d < tol_cm:
-
-                hits_in_tol.append(hit)
-
-        return hits_in_tol, xs, ys, zs
 
 def Digi_Hit_beforeCutSBT(hit, cutSBTDIS, ShipGeo): #maybe this could be changed by using hit.GetXYZ()
     '''Returns True if there is any SBT hit before cutSBTDIS cm from vessel entrance. Then the event cannot be vetoed.'''
-    #detectorID = hit.GetDetectorID()
-    #detIDstr = str(detectorID)
-    #Zlayer = int(detIDstr[2:4])
-    #if z_SBTcell(Zlayer) <= cutSBTDIS:
-     #   print("z position of SBT cell:",z_SBTcell(Zlayer))
-      #  return True 
     if (hit.GetXYZ().Z() - ShipGeo.decayVolume.z0) <= cutSBTDIS:
         return True # cannot be vetoed if there is no SBT between [0,cutSBTDIS] cm
     else:
@@ -1022,8 +864,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
             #print("Track indices of the two daughter tracks:", track_index_first, track_index_last)
 
             for tr in [track_index_first,track_index_last]:
-                #print('extrapolation print:',extrapolateTrackToSBT(event,tr))
-                bestHit,xs_, ys_, zs_= extrapolateTrackToSBT(event,tr)
+                bestHit,xs_, ys_, zs_= extrapolateTrackToSBT_acts(event,tr)
                 xs.append(xs_)
                 ys.append(ys_)
                 zs.append(zs_)
@@ -1131,7 +972,7 @@ def Main_function():
         print("No input provided. Use --filelist, --path or --paths.")
         return
 
-    global _genfit_field_ready, actsMode, _dis_cache
+    global _dis_cache
     for current_path, reco_files in groups:
         print(f"Processing {len(reco_files)} reco files below {current_path}")
         for reco_file in reco_files:
@@ -1151,14 +992,13 @@ def Main_function():
                 tree.AddFriend("ship_reco_sim", reco_file)
                 _dis_cache = (None, None)  # entry numbers start again at 0 in every file
 
-                actsMode = uses_acts(tree)
+                if not uses_acts(tree):
+                    raise RuntimeError(f"{reco_file} has no RecoTracks: this script only reads ACTS reco (--trackFitter acts)")
                 if not sgeo:  # all files of a production share one geometry, load it once and keep it open
                     fgeo = ROOT.TFile.Open(geo_file)
                     ShipGeo = load_from_root_file(fgeo, "ShipGeo")
                     print(f'ShipGeo loaded from {geo_file}')
                     sgeo = fgeo["FAIRGeom"]
-                    if not _genfit_field_ready and not actsMode:  # GenFit field/material only needed for the GenFit extrapolation
-                        initial_AnalysisContext(ShipGeo)
 
                 if options.testing_code and files > 10:
                     break
