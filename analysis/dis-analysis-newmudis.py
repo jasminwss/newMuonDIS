@@ -16,7 +16,7 @@ from array import array
 import numpy as np
 
 #from rootpyPickler import Unpickler
-import ROOT, os, sys, glob
+import ROOT, os, sys, glob, re
 # shared modules (selectionsteps, vertexeff) are the ones of MuonBackground; xyz plots from detector_layout.py (also in MuonBackground)
 sys.path.insert(0, '/afs/cern.ch/work/j/jaweiss/private/MuonBackground')
 import shipRoot_conf  # loads the FairShip/Pythia libraries (and GenFit, still needed by some FairShip classes)
@@ -80,11 +80,13 @@ lisc_region_map = {
     'VetoOuterWall': 'outer_wall',
     'VetoLongitRib': 'rib',
     'VetoVerticalRib': 'rib',
+    'vLongitRibY': 'rib', # longitudinal rib of the SBT frame (muDIS_material SBTfr)
     'glass': 'UBT',
     'UpstreamTaggerRegion': 'UBT', # UBT volume in the TRY2026 geometry
     'Magn': 'MS', # muon shield magnets Magn1..Magn7 (TRY2026), see normalise_basename
     'Tr1': 'stt1', # straw tracker station 1 (Tr1_1, Tr1_frame_...)
     'straw': 'stt1', # straw walls; straw_ exists in all 4 stations, but the DIS events are all in Tr1
+    'gas': 'stt1', # straw gas (muDIS_material SSTsens)
     'cave': 'cave', # cavern air (cave_1)
     'Cavern': 'cavern' # cavern concrete (Cavern_1)
 }
@@ -92,7 +94,7 @@ lisc_sbt_regions = ['LiSc', 'inner_wall', 'outer_wall', 'rib']
 set_regions(
     labels=['helium', 'balloon'] + lisc_sbt_regions + ['MS', 'UBT', 'stt1', 'cave', 'cavern'],
     sbt_labels=lisc_sbt_regions,
-    sbt_names={'LiSc', 'VetoInnerWall', 'VetoOuterWall', 'VetoLongitRib'},
+    sbt_names={'LiSc', 'VetoInnerWall', 'VetoOuterWall', 'VetoLongitRib', 'vLongitRibY'},
     basename_map=lisc_region_map,
 )
 unclassified_DIS = Counter() # base names of DIS volumes that are in none of the regions
@@ -124,7 +126,7 @@ def update_selection_rawcounts(region_label, step_index):
 
 def persist_material_tables(outfile_base):
     mats = [m for m in MATERIAL_ORDER if m in mat_counts_raw] + sorted(set(mat_counts_raw) - set(MATERIAL_ORDER))
-    note = (f"\nDIS events in none of our regions, not counted here (muDIS_material: n): {dict(mat_not_in_region)}\n"
+    note = (f"\nNot in the table: DIS events whose vertex volume is in none of our regions (muDIS_material: n): {dict(mat_not_in_region)}\n"
             if mat_not_in_region else '')
     for name, table, fmt in (('SelMat.txt', mat_counts, '{:.6g}'), ('SelRawMat.txt', mat_counts_raw, '{}')):
         rows = [[m] + [fmt.format(v) for v in table[m]] for m in mats]
@@ -352,13 +354,36 @@ def dis_track(event):
     return event.MCTrack[_dis_cache[1]]
 
 
-SIGMA_DIS_MB = 0.006  # placeholder from A. Magnan (muDIS_XS in these files is a dummy); new replayfilter files will carry an analytical XS
+SIGMA_DIS_MB = 0.006  # placeholder from A. Magnan, only for files whose muDIS_xsec is a dummy (-1, e.g. 261105)
+xsec_source = Counter()  # events weighted with muDIS_xsec / with the placeholder, printed at the end
+
+def dis_xsec_mb(event):
+    """DIS cross section in mb: the analytical Pythia6 value muDIS_xsec of the event (since 261112), else the placeholder."""
+    xs = getattr(event, 'muDIS_xsec', -1)
+    if xs > 0:
+        xsec_source['muDIS_xsec'] += 1
+        return xs
+    xsec_source['placeholder 0.006 mb'] += 1
+    return SIGMA_DIS_MB
+
 # muon weights are per spill for the FULL 2018 sample; only part of it was processed -> scale by sumW_tot / sumW_samples
 SUMW_TOT = 3.4428233e+09       # full 2018 sample at 50 cm from the shield exit face = 1 spill (A. Magnan)
-# shortcut: sum of the prepareEvents records of the 97 newer replayfilter files (A. Magnan); wrong for a subset (--test, short runs), read the metadata per file then
-SUMW_SAMPLES = 55814197.2254
+SUMW_SAMPLES = None  # sum of the prepareEvents records of all input sim files, set in Main_function (prepare_sumw)
 
-def define_muon_weight(event, SHiP_running=15, sigma_mb=SIGMA_DIS_MB):
+def prepare_sumw(sim_file):
+    """{record: sum_weights} of the prepareEvents records in the user info of cbmsim (muDIS_normalization),
+    read like A. Magnan's printNormalization.py. 261105: one record per file, 261112 merged: one per original file."""
+    f = ROOT.TFile.Open(sim_file)
+    meta = f.Get("cbmsim").GetUserInfo().FindObject('muDIS_normalization')
+    if not meta:
+        f.Close()
+        raise RuntimeError(f"{sim_file}: no muDIS_normalization in the user info of cbmsim")
+    out = {rec.GetName(): rec.FindObject('sum_weights').GetVal() for rec in meta
+           if rec.ClassName() == 'TList' and rec.FindObject('stage').GetTitle() == 'prepareEvents'}
+    f.Close()
+    return out
+
+def define_muon_weight(event, SHiP_running=15):
     """Event weight for SHiP_running years: wDIS * sigma_DIS * N_A * sumW_tot/sumW_samples * n_spill.
 
     wDIS = fW of the DIS daughters = w_mu * rho * L / N_DIS, as written by the newMuDIS generator; it already
@@ -366,7 +391,7 @@ def define_muon_weight(event, SHiP_running=15, sigma_mb=SIGMA_DIS_MB):
     """
     w_DIS = dis_track(event).GetWeight()
     N_a = 6.022e+23
-    sigma_DIS = sigma_mb * 1e-27 * N_a  # mb -> cm^2, per mole
+    sigma_DIS = dis_xsec_mb(event) * 1e-27 * N_a  # mb -> cm^2, per mole
     nPOTinteraction = (2.e+20) * (SHiP_running / 5)
     nPOTinteraction_perspill = 5.e+13
     n_Spill = nPOTinteraction / nPOTinteraction_perspill
@@ -432,7 +457,7 @@ def fill_SBT_plots(event, sgeo, ShipGeo, part_vtx=None, part_mom=None, weight=1,
             px = event.MCTrack[0].GetPx()
             py = event.MCTrack[0].GetPy()
             pz = event.MCTrack[0].GetPz()
-            cross = SIGMA_DIS_MB  # placeholder, see define_muon_weight
+            cross = getattr(event, 'muDIS_xsec', -1)  # mb, -1 = dummy (placeholder used in the weight)
             w_mu = getattr(event.MCTrack[0], "GetWeight", lambda: None)()
             print(
                 f"XY_FILL ALL: TrackID={tid} start=({startX:.2f},{startY:.2f},{startZ:.2f}) "
@@ -972,24 +997,56 @@ def Main_function():
         print("No input provided. Use --filelist, --path or --paths.")
         return
 
-    global _dis_cache
+    # reco files per sim file: X_rec.root belongs to X.root, the chunks X_chunk<first>_rec.root (./prod with CHUNK) too,
+    # sorted by first event. ship_reco_sim of a chunk starts at entry 0 = sim entry <first>.
+    sim_groups = []
     for current_path, reco_files in groups:
-        print(f"Processing {len(reco_files)} reco files below {current_path}")
+        by_sim = {}
         for reco_file in reco_files:
+            m = re.match(r'(.*)_chunk(\d+)_rec\.root$', reco_file)
+            sim_file = (m.group(1) if m else reco_file[:-len('_rec.root')]) + '.root'
+            by_sim.setdefault(sim_file, []).append((int(m.group(2)) if m else 0, reco_file))
+        sim_groups += [(current_path, s, sorted(c)) for s, c in sorted(by_sim.items())]
+
+    # muon weights: sum of the prepareEvents records of all sim files (record ids are unique, a file is counted once)
+    global SUMW_SAMPLES
+    records = {}
+    for _, sim_file, _ in sim_groups:
+        if os.path.exists(sim_file):
+            records.update(prepare_sumw(sim_file))
+    if not records:
+        print("No prepareEvents normalisation records in the sim files, cannot weight.")
+        return
+    SUMW_SAMPLES = sum(records.values())
+    print(f"SUMW_SAMPLES = {SUMW_SAMPLES:.10g} from {len(records)} prepareEvents records "
+          f"(SUMW_TOT/SUMW_SAMPLES = {SUMW_TOT / SUMW_SAMPLES:.6g})")
+
+    global _dis_cache
+    for current_path, sim_file, chunks in sim_groups:
+            reco_file = chunks[0][1]
             jobDir = os.path.relpath(os.path.dirname(reco_file), current_path)
             f = None
             try:
-                sim_file = reco_file[:-len('_rec.root')] + '.root'
                 geo_file = os.path.join(os.path.dirname(sim_file), 'geo_' + os.path.basename(sim_file))
                 if not os.path.exists(sim_file):
                     print(f'Missing sim file {sim_file}, skipping.')
                     continue
 
                 # MC truth (MCTrack, vetoPoint, ...) lives in the sim file, reco output
-                # (Particles, RecoTracks, ...) in ship_reco_sim of the reco file -> attach as friend
+                # (Particles, RecoTracks, ...) in ship_reco_sim of the reco file(s) -> attach as friend, chunks as a chain
+                reco_chain = ROOT.TChain("ship_reco_sim")
+                for first, rf in chunks:
+                    if first != reco_chain.GetEntries():  # a missing chunk would shift every later event
+                        if options.testing_code:  # test while reco runs: only the chunks without gap from event 0
+                            break
+                        raise RuntimeError(f"{rf} starts at event {first}, but the chunks before it end at {reco_chain.GetEntries()}")
+                    reco_chain.Add(rf)
                 f = ROOT.TFile.Open(sim_file)
                 tree = f.Get("cbmsim")
-                tree.AddFriend("ship_reco_sim", reco_file)
+                tree.AddFriend(reco_chain)
+                n_reco = reco_chain.GetEntries()
+                if n_reco != tree.GetEntries() and not options.testing_code:
+                    raise RuntimeError(f"{sim_file}: {tree.GetEntries()} sim events, but {n_reco} reco events in {len(chunks)} reco file(s)")
                 _dis_cache = (None, None)  # entry numbers start again at 0 in every file
 
                 if not uses_acts(tree):
@@ -1006,7 +1063,9 @@ def Main_function():
                 print(files, jobDir)
                 files += 1
 
-                for eventNr, event in enumerate(tree):
+                for eventNr in range(n_reco):
+                    tree.GetEntry(eventNr)
+                    event = tree
                     try:
                         main_analysis(event, sgeo, ShipGeo, finalstate=finalstate)
                     except Exception as e:
@@ -1052,6 +1111,7 @@ def Main_function():
         sbt_veto=SBTVeto,
         test=options.testing_code
     )
+    print("DIS cross section used for the weights:", dict(xsec_source))
     if unclassified_DIS:
         print("DIS events in no region (not in the cutflow):", unclassified_DIS.most_common())
     for key in keylist_hist:

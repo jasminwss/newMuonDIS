@@ -2,7 +2,7 @@
 # Single entry point for the new muon DIS productions, see README.md.
 #   ./prod status                          overview of all productions
 #   ./prod <production> check              is its FairShip ready to run?
-#   ./prod <production> reco short|full    reconstruct the input files that have no reco file yet (short: 5 of them)
+#   ./prod <production> reco short|full    reconstruct what has no reco file yet (short: 5 jobs); with CHUNK in config.sh one job per CHUNK events
 #   ./prod <production> ana [partialreco|fullreco]   DIS analysis of the reco files (default: both channels)
 # Add --dry-run to reco and ana to see what would be submitted, without submitting.
 # Add --test to ana for a test on the reco files that exist (script stops early, see testing_code), even while reco jobs still run.
@@ -24,6 +24,7 @@ load_config() {
     NAME=$1
     PROD_DIR=$ROOT/$NAME
     [ -f "$PROD_DIR/config.sh" ] || die "unknown production '$NAME', available: $(productions | tr '\n' ' ')"
+    unset INPUT_SELECT CHUNK  # optional settings, must not leak from the previous production in status
     # shellcheck source=/dev/null
     source "$PROD_DIR/config.sh"
     BATCH=newMuonDIS_$NAME
@@ -43,8 +44,19 @@ inputs() {  # input sim files, one per line; with INPUT_SELECT only those whose 
     jq -r "select($INPUT_SELECT) | input_filename" "${jsons[@]}" | sed 's/\.json$/.root/' \
         | while read -r f; do [ -f "$f" ] && echo "$f"; done
 }
-outdir_of() { local rel=${1#"$INPUT_BASE"/}; echo "$EOS_BASE/$(dirname "$rel")"; }
-rec_of() { local n; n=$(basename "$1"); echo "$(outdir_of "$1")/${n%.root}_rec.root"; }
+outdir_of() { local d; d=$(dirname "${1#"$INPUT_BASE"/}"); if [ "$d" = . ]; then echo "$EOS_BASE"; else echo "$EOS_BASE/$d"; fi; }
+units() {  # reco jobs as input,reco_file,first_event,n_events (0 = all): one per input file, with CHUNK one per CHUNK events
+    local f base n first
+    while read -r f; do
+        base="$(outdir_of "$f")/$(basename "${f%.root}")"
+        if [ -z "${CHUNK:-}" ]; then echo "$f,${base}_rec.root,0,0"; continue; fi
+        n=$(jq -r '.filter.events_selected // empty' "${f%.root}.json" 2> /dev/null || true)
+        [[ $n =~ ^[0-9]+$ ]] || { echo "ERROR: no event count (.filter.events_selected) in ${f%.root}.json" >&2; return 1; }
+        for ((first = 0; first < n; first += CHUNK)); do
+            printf '%s,%s_chunk%05d_rec.root,%d,%d\n' "$f" "$base" "$first" "$first" "$CHUNK"
+        done
+    done < <(inputs)
+}
 queued() {  # [batch] jobs of this production in the queue; condor_q fails now and then, so retry
     local batch=${1:-$BATCH} out try
     for try in 1 2 3; do
@@ -93,6 +105,9 @@ check() {
     local n
     n=$(inputs | wc -l)
     if [ "$n" -gt 0 ]; then ok "$n input files in $INPUT_BASE${INPUT_SELECT:+ (selected by .json: $INPUT_SELECT)}"; else bad "no input files $INPUT_BASE/$INPUT_PATTERN${INPUT_SELECT:+ with $INPUT_SELECT}"; fi
+    if [ -n "${CHUNK:-}" ]; then
+        if n=$(units | wc -l) && units > /dev/null; then ok "$n reco jobs of $CHUNK events"; else bad "cannot split the input into chunks of $CHUNK events"; fi
+    fi
 
     [ "$CHECK_FAILED" = false ]
 }
@@ -114,18 +129,18 @@ cmd_reco() {
     [ "$active" != "?" ] || die "condor_q failed 3 times, cannot tell whether jobs of $BATCH are still running, try again"
     [ "$active" -eq 0 ] || die "$active jobs of $BATCH are still in the queue, wait until they are done"
 
-    # job list: the inputs without reco file, as input,outdir
+    # job list: the units without reco file, as input,reco_file,first_event,n_events
     mkdir -p "$PROD_DIR/logs/reco"
-    local joblist=$PROD_DIR/logs/reco/joblist_$(date +%Y%m%d_%H%M%S).txt total=0 done=0 n=0 f
+    local joblist=$PROD_DIR/logs/reco/joblist_$(date +%Y%m%d_%H%M%S).txt total=0 done=0 n=0 f rec first nev
     : > "$joblist"
-    while read -r f; do
+    while IFS=, read -r f rec first nev; do
         total=$((total + 1))
-        if [ -f "$(rec_of "$f")" ]; then done=$((done + 1)); continue; fi
+        if [ -f "$rec" ]; then done=$((done + 1)); continue; fi
         [ "$n" -lt "$limit" ] || continue
-        echo "$f,$(outdir_of "$f")" >> "$joblist"
+        echo "$f,$rec,$first,$nev" >> "$joblist"
         n=$((n + 1))
-    done < <(inputs)
-    echo "$NAME: $total input files, $done already reconstructed, submitting $n ($mode)"
+    done < <(units)
+    echo "$NAME: $total reco jobs${CHUNK:+ of $CHUNK events}, $done already done, submitting $n ($mode)"
     [ "$n" -gt 0 ] || { rm -f "$joblist"; return; }
 
     local vars=(PIPELINE="$PIPELINE" PROD_DIR="$PROD_DIR" FAIRSHIP="$FAIRSHIP" BATCH="$BATCH" JOBLIST="$joblist")
@@ -139,7 +154,17 @@ cmd_reco() {
     fi
 
     # create the output folders here, not in hundreds of jobs at once (mkdir race on EOS)
-    cut -d, -f2 "$joblist" | sort -u | xargs mkdir -p || echo "WARNING: could not create all output folders, the jobs will try themselves"
+    cut -d, -f2 "$joblist" | xargs -n1 dirname | sort -u | xargs mkdir -p || echo "WARNING: could not create all output folders, the jobs will try themselves"
+    # the analysis needs sim and geo next to the reco files; reco.sh reads the input directly, so copy them here, once
+    local d src
+    while read -r f; do
+        d=$(outdir_of "$f")
+        for src in "$f" "$(dirname "$f")/geo_$(basename "$f")"; do
+            [ -f "$d/$(basename "$src")" ] && continue
+            { cp "$src" "$d/$(basename "$src").part" && mv "$d/$(basename "$src").part" "$d/$(basename "$src")"; } \
+                || echo "WARNING: could not copy $src to $d, the analysis needs it there"
+        done
+    done < <(cut -d, -f1 "$joblist" | sort -u)
 
     local output cluster
     output=$(condor_submit "$PIPELINE/reco.sub" "${vars[@]}") || { echo "$output"; die "condor_submit failed"; }
@@ -150,7 +175,7 @@ cmd_reco() {
     echo "Output: $EOS_BASE   Progress: ./prod status"
 }
 
-missing_count() { local f m=0; while read -r f; do [ -f "$(rec_of "$f")" ] || m=$((m + 1)); done < <(inputs); echo "$m"; }
+missing_count() { local rec m=0; while IFS=, read -r _ rec _ _; do [ -f "$rec" ] || m=$((m + 1)); done < <(units); echo "$m"; }
 
 cmd_ana() {
     local channels=${1:-"partialreco fullreco"} c
@@ -167,14 +192,13 @@ cmd_ana() {
 
     # the analysis gets exactly the reco files of the selected inputs (INPUT_SELECT), as a list
     mkdir -p "$PROD_DIR/logs/ana"
-    local filelist=$PROD_DIR/logs/ana/filelist_$(date +%Y%m%d_%H%M%S).txt f rec
+    local filelist=$PROD_DIR/logs/ana/filelist_$(date +%Y%m%d_%H%M%S).txt rec
     total=0
     : > "$filelist"
-    while read -r f; do
+    while IFS=, read -r _ rec _ _; do
         total=$((total + 1))
-        rec=$(rec_of "$f")
         [ -f "$rec" ] && echo "$rec" >> "$filelist"
-    done < <(inputs)
+    done < <(units)
     missing=$((total - $(wc -l < "$filelist")))
     if [ "$TEST" = true ]; then
         [ -s "$filelist" ] || { rm -f "$filelist"; die "no reco file yet, nothing to test"; }
@@ -184,6 +208,8 @@ cmd_ana() {
         active=$(queued "$BATCH")
         [ "$active" != "?" ] || die "condor_q failed 3 times, try again"
         [ "$active" -eq 0 ] || { rm -f "$filelist"; die "$missing selected files have no reco file yet and $active reco jobs are in the queue, wait for them"; }
+        # the chunks are attached to the sim file in order, a gap would shift all later events
+        [ -z "${CHUNK:-}" ] || { rm -f "$filelist"; die "$missing of $total chunks have no reco file, the analysis needs all of them: ./prod $NAME reco full"; }
         echo "WARNING: $missing of $total input files have no reco file, the analysis runs without them (./prod $NAME reco full first?)"
     fi
     echo "$NAME: analysis of $((total - missing)) reco files${INPUT_SELECT:+ (inputs selected by .json: $INPUT_SELECT)}, channels: $channels"
@@ -221,7 +247,7 @@ cmd_status() {
         if check > /dev/null 2>&1; then state=ready; else state="NOT READY -> ./prod $name check"; fi
         printf '%-16s %s @ %s  %s\n' "$name" "$BRANCH" "$commit" "$state"
 
-        total=$(inputs | wc -l)
+        total=$(units | wc -l)
         missing=$(missing_count)
         printf '    reco %s/%s files, %s jobs in the queue\n' "$((total - missing))" "$total" "$(queued "$BATCH")"
         last=$(grep '  reco ' "$PROD_DIR/submissions.log" 2> /dev/null | tail -1 || true)

@@ -1,21 +1,28 @@
 #!/bin/bash
 set -eo pipefail
 
-# Reconstruction (ACTS + calo PID) of one filtered muon DIS file.
+# Reconstruction (ACTS + calo PID) of one filtered muon DIS file, or of one chunk of events of it.
 # Arguments (see reco.sub, filled in by ../prod via the job list):
 #   $1 = FAIRSHIP  FairShip worktree of this production
-#   $2 = INPUT     muonDis_*_filtered.root (sim file), the geo file geo_<same name> lies next to it
-#   $3 = OUTDIR    output folder on EOS, mirrors the input folder <hash>/<hash>/<n>/
-# If the reco file already exists in OUTDIR the job does nothing, so resubmitting only redoes what is missing.
+#   $2 = INPUT     sim file, the geo file geo_<same name> lies next to it
+#   $3 = REC_FILE  reco output on EOS (X_rec.root, or X_chunk<first>_rec.root for a chunk)
+#   $4 = FIRST     first event of the chunk
+#   $5 = NEVENTS   events in the chunk, 0 = the whole file
+# If REC_FILE already exists the job does nothing, so resubmitting only redoes what is missing.
 
 FAIRSHIP=$1
 INPUT=$2
-OUTDIR=$3
+REC_FILE=$3
+FIRST=${4:-0}
+NEVENTS=${5:-0}
 
 NAME=$(basename "$INPUT")
 GEO="$(dirname "$INPUT")/geo_$NAME"
-REC_NAME="${NAME%.root}_rec.root"   # name ShipReco.py gives its output
-REC_FILE="$OUTDIR/$REC_NAME"
+REC_NAME="${NAME%.root}_rec.root"   # name ShipReco.py gives its output (in the working dir)
+OUTDIR=$(dirname "$REC_FILE")
+RANGE=()
+# ship_reco_sim of a chunk starts at entry 0 = sim entry FIRST; the analysis chains the chunks in order
+[ "$NEVENTS" -gt 0 ] && RANGE=(--firstEvent "$FIRST" -n "$NEVENTS")
 
 if [ -f "$REC_FILE" ]; then
     echo "SUCCESS: nothing to do, $REC_FILE exists."
@@ -37,22 +44,21 @@ export QT_QPA_PLATFORM=offscreen
 export PATH=/cvmfs/ship-nightlies.cern.ch/pixi/0.72.0-rattlerfs-layers-d5a7568/bin:$PATH
 PIXI_RUN=(pixi cvmfs "$FAIRSHIP")
 echo "Using FAIRSHIP=$FAIRSHIP (pixi cvmfs), branch $(git -C "$FAIRSHIP" branch --show-current), commit $(git -C "$FAIRSHIP" rev-parse --short HEAD)"
-echo "Input: $INPUT"
+echo "Input: $INPUT${RANGE[*]:+, events $FIRST..$((FIRST + NEVENTS - 1))}"
 
 WORKDIR=$(mktemp -d)
 trap 'rm -rf "$WORKDIR"' EXIT
 cd "$WORKDIR"
 
-# local copies: the input folders are someone else's and read-only, ShipReco.py writes next to its working dir
-cp "$INPUT" "$NAME"
-cp "$GEO" "geo_$NAME"
-
+# the input is opened read-only and ShipReco.py writes into the working dir: no local copy needed
+# (a 634 MB merged file would otherwise be copied by every chunk job)
 echo
 echo "Reconstruction using ShipReco.py (ACTS, calo PID)"
 echo "=============================================================="
 "${PIXI_RUN[@]}" python "$FAIRSHIP/macro/ShipReco.py" \
-    -f "$NAME" \
-    -g "geo_$NAME" \
+    -f "$INPUT" \
+    -g "$GEO" \
+    "${RANGE[@]}" \
     --trackFitter acts \
     --caloScoringPlanePID "$FAIRSHIP/geometry/caloScoringPlane_pid_provided.yaml" 2>&1 | tee reco.log
 
@@ -61,6 +67,6 @@ echo "=============================================================="
 # copy under a temporary name first, so an interrupted copy is never counted as done
 cp "$REC_NAME" "$REC_FILE.part"
 mv "$REC_FILE.part" "$REC_FILE"
-cp reco.log "$OUTDIR/${NAME%.root}_reco.log"
+cp reco.log "${REC_FILE%_rec.root}_reco.log"
 
 echo "SUCCESS: $REC_FILE"
