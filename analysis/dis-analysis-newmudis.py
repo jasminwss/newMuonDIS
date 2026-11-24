@@ -6,6 +6,8 @@
 #    starts upstream, MCTrack[1..] can be soft particles of the muon (those carry the muon weight)
 #  - weight: wDIS from the root file (fW of the DIS daughters = w_mu * rho * L / N_DIS), no helium_rhoL recomputation,
 #    times sigma_DIS (placeholder 0.006 mb from A. Magnan until the new files carry the analytical cross section)
+#  - soft-soft candidates (both tracks from soft particles of the muon) get the muon weight w_mu (no sigma);
+#    events and candidates per cut step and muDIS_material -> StepTables.txt
 #  - output folder from --outdir
 
 import ROOT, os
@@ -134,6 +136,57 @@ def persist_material_tables(outfile_base):
         with open(outfile_base + name, 'w') as out:
             out.write(tabulate(rows, headers=['muDIS_material'] + selection_steps, tablefmt='grid') + '\n' + note)
         print(f"Selection counts per muDIS_material to {outfile_base + name}")
+
+# One table per cut step, rows muDIS_material, events and candidates (pairs) counted separately -> StepTables.txt
+PID_CLASSES = ('lepton-lepton', 'lepton-hadron', 'other PID')
+ORIGINS = ('dis', 'soft', 'unmatched')
+step_tab = {}  # (step, muDIS_material) -> cell, see record_step
+_cur_muon = None  # MCTrack[0] kinematics of the current event = input muon (muDIS_muEntry is not unique over files)
+
+def _new_cell():
+    return {'ev': 0, 'ev_w': 0.0, 'ev_w2': 0.0, 'mu': set(), 'pairs': 0, 'pair_w': 0.0, 'pair_w2': 0.0,
+            'pid': Counter(), 'orig': Counter()}
+
+def record_step(step, cands, ev_weight):
+    """cands: [(weight, pid_class, origin)] of the candidates that pass this step (and all before)."""
+    c = step_tab.setdefault((step, _cur_material), _new_cell())
+    c['ev'] += 1
+    c['ev_w'] += ev_weight
+    c['ev_w2'] += ev_weight ** 2
+    c['mu'].add(_cur_muon)
+    for w, pid, orig in cands:
+        c['pairs'] += 1
+        c['pair_w'] += w
+        c['pair_w2'] += w * w
+        c['pid'][pid] += 1
+        c['orig'][orig] += 1
+
+def persist_step_tables(outfile_base):
+    used = {m for _, m in step_tab}
+    mats = [m for m in MATERIAL_ORDER if m in used] + sorted(used - set(MATERIAL_ORDER))
+    headers = (['muDIS_material', 'MC events', 'distinct input muons', 'MC pairs'] + list(PID_CLASSES)
+               + [f'{o} pairs' for o in ORIGINS] + ['event Σw ± √Σw²', 'pair Σw ± √Σw²'])
+    out = ["Events and reco candidates (pairs) per cut step and muDIS_material.\n"
+           "Pairs: candidates passing this step and all before. Pair origin from the MC truth of both tracks: dis if a\n"
+           "track comes from the DIS block, soft if both come from soft particles of the muon, else unmatched.\n"
+           "Pair weight: w_mu * SUMW_TOT/SUMW_SAMPLES * n_spill for soft pairs (no sigma), else the DIS weight.\n"
+           "Event weight: DIS weight if a passing pair is dis or unmatched, else the soft weight. PID: calo PID.\n"]
+    for s, name in enumerate(selection_steps):
+        rows = []
+        for m in mats + ['ALL']:
+            cells = [step_tab.get((s, mm), _new_cell()) for mm in (mats if m == 'ALL' else [m])]
+            tot = lambda k: sum(c[k] for c in cells)
+            rows.append([m, tot('ev'), len(set().union(*(c['mu'] for c in cells))), tot('pairs')]
+                        + [sum(c['pid'][p] for c in cells) for p in PID_CLASSES]
+                        + [sum(c['orig'][o] for c in cells) for o in ORIGINS]
+                        + [f"{tot('ev_w'):.3g} ± {tot('ev_w2') ** 0.5:.3g}",
+                           f"{tot('pair_w'):.3g} ± {tot('pair_w2') ** 0.5:.3g}"])
+        out.append(f"\nStep {s} | {name}\n" + tabulate(rows, headers=headers, tablefmt='grid') + '\n')
+    if mat_not_in_region:
+        out.append(f"\nNot in the tables: DIS events whose vertex volume is in none of our regions (muDIS_material: n): {dict(mat_not_in_region)}\n")
+    with open(outfile_base + 'StepTables.txt', 'w') as f:
+        f.writelines(out)
+    print(f"Per-step tables to {outfile_base + 'StepTables.txt'}")
 
 
 event_log_lines = []
@@ -392,10 +445,36 @@ def define_muon_weight(event, SHiP_running=15):
     w_DIS = dis_track(event).GetWeight()
     N_a = 6.022e+23
     sigma_DIS = dis_xsec_mb(event) * 1e-27 * N_a  # mb -> cm^2, per mole
+    return w_DIS * sigma_DIS * sample_norm(SHiP_running)
+
+def sample_norm(SHiP_running=15):
+    """SUMW_TOT/SUMW_SAMPLES * n_spill for SHiP_running years."""
     nPOTinteraction = (2.e+20) * (SHiP_running / 5)
     nPOTinteraction_perspill = 5.e+13
     n_Spill = nPOTinteraction / nPOTinteraction_perspill
-    return w_DIS * sigma_DIS * (SUMW_TOT / SUMW_SAMPLES) * n_Spill
+    return (SUMW_TOT / SUMW_SAMPLES) * n_Spill
+
+def soft_weight(event, SHiP_running=15):
+    """Weight of a pair of soft tracks only: full muon weight w_mu (no sigma, no rho*L).
+    shortcut: a muon is copied into 300-800 DIS events, so soft pairs are counted that often (OPEN_QUESTIONS.md #1)."""
+    return event.MCTrack[0].GetWeight() * sample_norm(SHiP_running)
+
+def track_origin(event, fit_idx):
+    """'dis' / 'soft' / 'unmatched' for a fitted track, from its primary ancestor (MCTrack with mother 0):
+    dis if that one starts at the DIS vertex (DIS block), soft otherwise (also the incoming muon MCTrack[0])."""
+    mc = event.fitTrack2MC[fit_idx]
+    if mc < 0:
+        return 'unmatched'
+    while event.MCTrack[mc].GetMotherId() > 0:
+        mc = event.MCTrack[mc].GetMotherId()
+    t, d = event.MCTrack[mc], dis_track(event)
+    if mc > 0 and (t.GetStartX(), t.GetStartY(), t.GetStartZ()) == (d.GetStartX(), d.GetStartY(), d.GetStartZ()):
+        return 'dis'
+    return 'soft'
+
+def pair_origin(event, part):
+    o = {track_origin(event, part.GetDaughter(0)), track_origin(event, part.GetDaughter(1))}
+    return 'dis' if 'dis' in o else 'soft' if o == {'soft'} else 'unmatched'
 
 
 def dist2InnerWall(part_vtx,sgeo):
@@ -812,8 +891,11 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
     baseName = normalise_basename(origin_node.split("_")[0])
 
     region_label = region_label_from_basename(baseName)
-    global _cur_material
+    global _cur_material, _cur_muon
     _cur_material = str(event.muDIS_material)
+    mu = event.MCTrack[0]
+    _cur_muon = (mu.GetPx(), mu.GetPy(), mu.GetPz(), mu.GetStartX(), mu.GetStartY(), mu.GetStartZ())
+    w_soft = soft_weight(event)
     if not region_label:
         unclassified_DIS[baseName] += 1
         mat_not_in_region[_cur_material] += 1
@@ -841,27 +923,36 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
 
     # ---------- apply cuts (step list and indices: selectionsteps_newmudis.py) ----------#
     if region_label:
-        def count(step):
-            update_selection_counts(region_label, step, weight)
+        def count(step, cands=()):
+            """cands: (weight, pid class, origin) of the candidates passing this step; the event gets the
+            DIS weight if one of them is not soft-soft (or there are none), else the soft weight."""
+            w = weight if not cands or any(o != 'soft' for _, _, o in cands) else w_soft
+            update_selection_counts(region_label, step, w)
             update_selection_rawcounts(region_label, step)
+            record_step(step, cands, w)
 
         count(0)  # DIS in region
         selected_candidate = selected_vtx = selected_mom = None
         pid_satisfied = False
         if len(event.Particles) > 0:
-            count(1)  # has reco candidate
-            # steps 2-7: the event passes a cut if any candidate passes it and all cuts before it
-            best = 0
+            infos, n_pass = [], []
             for part in event.Particles:
+                orig = pair_origin(event, part)
+                pid = {1: 'lepton-lepton', 2: 'lepton-hadron'}.get(int(pid_decision(event, part)), 'other PID')
+                infos.append((w_soft if orig == 'soft' else weight, pid, orig))
                 n_passed, vtx = candidate_cuts_passed(event, part, sgeo, ShipGeo)
+                n_pass.append(n_passed)
                 if n_passed >= 3:  # reached the fiducial cut: distance to inner wall vs z vertex
                     h['Dist2WallvsVtx_z'].Fill(dis_track(event).GetStartZ(), dist2InnerWall(vtx, sgeo))
-                best = max(best, n_passed)
-            for step in range(2, 2 + best):
-                count(step)
+            count(1, infos)  # has reco candidate
+            # steps 2-7: the event passes a cut if any candidate passes it and all cuts before it
+            for step in range(2, 2 + max(n_pass)):
+                count(step, [i for i, n in zip(infos, n_pass) if n >= step - 1])
 
-            if best == N_CANDIDATE_CUTS and len(event.Particles) == 1:
-                count(8)  # exactly 1 reco candidate, and it passed all cuts above
+            if max(n_pass) == N_CANDIDATE_CUTS and len(event.Particles) == 1:
+                sel_info = [infos[0]]
+                weight = infos[0][0]  # from here on only this candidate: histograms get its weight
+                count(8, sel_info)  # exactly 1 reco candidate, and it passed all cuts above
                 selected_candidate = event.Particles[0]
                 selected_vtx = ROOT.TVector3()
                 selected_candidate.GetVertex(selected_vtx)
@@ -876,7 +967,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                 elif finalstate == 'semileptonic':
                     pid_satisfied = int(pid_code) in (2, 3)
                 if pid_satisfied:
-                    count(9)  # incl. final state PID
+                    count(9, sel_info)  # incl. final state PID
 
         #extrapolation veto
         if pid_satisfied:
@@ -915,14 +1006,12 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                 print(f"AdvSBT veto applied with threshold {SBTVeto} MeV")
                 pass  # veto triggered, do not count
             else:
-                update_selection_counts(region_label, STEP_VETO, weight)  # SBT extrapolation veto passed
-                update_selection_rawcounts(region_label, STEP_VETO)
+                count(STEP_VETO, sel_info)  # SBT extrapolation veto passed
                 if options.mass_cut and selected_mom.M()<= 0.15:
                     pass  # veto triggered, do not count
                 else:
                     if options.mass_cut:
-                        update_selection_counts(region_label, STEP_VETO + 1, weight)  # potential mass cut passed
-                        update_selection_rawcounts(region_label, STEP_VETO + 1)
+                        count(STEP_VETO + 1, sel_info)  # potential mass cut passed
                     else:
                         fill_SBT_plots(event, sgeo, ShipGeo, selected_vtx, selected_mom, weight, selected_mom.M(),baseName=baseName)
                         d1 = selected_candidate.GetDaughter(0)
@@ -1057,7 +1146,7 @@ def Main_function():
                     print(f'ShipGeo loaded from {geo_file}')
                     sgeo = fgeo["FAIRGeom"]
 
-                if options.testing_code and files > 10:
+                if options.testing_code and files > 200:
                     break
 
                 print(files, jobDir)
@@ -1098,6 +1187,7 @@ def Main_function():
     persist_SBT_stats(output_base)
     persist_selection_rawtable(output_base)
     persist_material_tables(output_base)
+    persist_step_tables(output_base)
     ut.writeHists(h, output_base + 'plots.root')
     print(f"Histograms saved to {output_base + 'plots.root'}")
     # Generate xyz scatter plots

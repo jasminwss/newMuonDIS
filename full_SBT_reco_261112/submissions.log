@@ -1,3 +1,5 @@
 2026-11-22 14:44:01  reco   cluster=13214453  mode=short jobs=5  branch=latest commit=c29d044f3
 2026-11-22 14:51:24  reco   cluster=13214456  mode=full jobs=110  branch=latest commit=c29d044f3
 2026-11-23 00:05:07  reco   cluster=13215057  mode=full jobs=3  branch=latest commit=c29d044f3
+2026-11-23 12:47:29  ana    cluster=13219785  channels=partialreco,fullreco files=113 list=filelist_20261123_124727.txt test=true  branch=latest commit=c29d044f3 script=8ff8be39
+2026-11-24 09:51:12  reco   cluster=13224162  mode=full jobs=115  branch=pr1540 commit=6d8e48575
