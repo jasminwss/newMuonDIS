@@ -5,7 +5,7 @@
 #  - DIS vertex: start of the last MCTrack with mother 0 (the DIS daughters). MCTrack[0] is the incoming muon and
 #    starts upstream, MCTrack[1..] can be soft particles of the muon (those carry the muon weight)
 #  - weight: wDIS from the root file (fW of the DIS daughters = w_mu * rho * L / N_DIS), no helium_rhoL recomputation,
-#    times sigma_DIS (placeholder 0.006 mb from A. Magnan until the new files carry the analytical cross section)
+#    times sigma_DIS (muDIS_xsec of the replayfilter, else A. Magnan's formula from muDIS_pPythia, else 0.006 mb)
 #  - soft-soft candidates (both tracks from soft particles of the muon) get the muon weight w_mu (no sigma);
 #    events and candidates per cut step and muDIS_material -> StepTables.txt
 #  - output folder from --outdir
@@ -347,6 +347,7 @@ for item in item_list:
         hist.GetListOfFunctions().Add(box)
 
 ut.bookHist(h, f'Dist2WallvsVtx_z', f'Distance to Wall vs z of IS vertex; z_vtx [cm]; d [cm]',50,low_z,high_z,40,0,200)
+ut.bookHist(h, 'nDaughters', 'Daughter tracks per reco candidate (all candidates, before cuts); n daughters; weighted candidates', 10, -0.5, 9.5)
 
 
 ut.bookHist(
@@ -407,17 +408,29 @@ def dis_track(event):
     return event.MCTrack[_dis_cache[1]]
 
 
-SIGMA_DIS_MB = 0.006  # placeholder from A. Magnan, only for files whose muDIS_xsec is a dummy (-1, e.g. 261105)
-xsec_source = Counter()  # events weighted with muDIS_xsec / with the placeholder, printed at the end
+SIGMA_DIS_MB = 0.006  # placeholder from A. Magnan, only if neither muDIS_xsec nor muDIS_pPythia is valid
+xsec_source = Counter()  # events weighted with muDIS_xsec / the formula / the placeholder, printed at the end
+
+def analytical_xsec_mb(p):
+    """A. Magnan's fit sigma(p) in mb, p = Pythia beam momentum in GeV/c (replayfilter cross_section: analytical,
+    htcondor_submission_scripts/NewMuonDIS/prodWorkflow/README.md)."""
+    return 0.0000599 + 0.0002839 * np.log(p / 2) ** 2
 
 def dis_xsec_mb(event):
-    """DIS cross section in mb: the analytical Pythia6 value muDIS_xsec of the event (since 261112), else the placeholder."""
+    """DIS cross section in mb: muDIS_xsec written by the replayfilter (since 261112); for unfiltered disreplay_gen
+    files (muDIS_xsec = -1) the same formula from muDIS_pPythia; else the placeholder."""
     xs = getattr(event, 'muDIS_xsec', -1)
     if xs > 0:
         xsec_source['muDIS_xsec'] += 1
         return xs
+    p = getattr(event, 'muDIS_pPythia', -1)
+    if p > 0:
+        xsec_source['formula(muDIS_pPythia)'] += 1
+        return analytical_xsec_mb(p)
     xsec_source['placeholder 0.006 mb'] += 1
     return SIGMA_DIS_MB
+
+assert abs(analytical_xsec_mb(229.06) - 0.006441) < 1e-6  # value checked by hand for a 261125 event
 
 # muon weights are per spill for the FULL 2018 sample; only part of it was processed -> scale by sumW_tot / sumW_samples
 SUMW_TOT = 3.4428233e+09       # full 2018 sample at 50 cm from the shield exit face = 1 spill (A. Magnan)
@@ -473,7 +486,7 @@ def track_origin(event, fit_idx):
     return 'soft'
 
 def pair_origin(event, part):
-    o = {track_origin(event, part.GetDaughter(0)), track_origin(event, part.GetDaughter(1))}
+    o = {track_origin(event, t) for t in part.GetDaughters()}
     return 'dis' if 'dis' in o else 'soft' if o == {'soft'} else 'unmatched'
 
 
@@ -674,28 +687,31 @@ def has_TD_hit(event, track_index):
     mc_id = event.fitTrack2MC[track_index]
     return any(p.GetTrackID() == mc_id for p in event.TimeDetPoint)
 
-N_CANDIDATE_CUTS = 6  # cutflow steps 2-7
+N_CANDIDATE_CUTS = 7  # cutflow steps 2-8
 
 def candidate_cuts_passed(event, part, sgeo, ShipGeo):
-    """(number of the candidate cuts, steps 2-7, passed in a row, candidate vertex)."""
+    """(number of the candidate cuts, steps 2-8, passed in a row, candidate vertex)."""
     vtx = ROOT.TVector3()
     part.GetVertex(vtx)
     mom = ROOT.TLorentzVector()
     part.Momentum(mom)
-    d1, d2 = part.GetDaughter(0), part.GetDaughter(1)
+    d = list(part.GetDaughters())
+    d1, d2 = d[0], d[-1]  # only meaningful for 2 daughters, the first cut requires that
 
     def good(t):
         st = track_fit(event, t)
         return int(round(st.ndf)) > 25 and st.chi2 / st.ndf < 5 and fit_mom_mag(event, t) > 1
 
     cuts = (
-        lambda: good(d1) and good(d2),                              # 2 nDoF>25 & chi2/ndf<5 & p>1GeV
-        lambda: has_TD_hit(event, d1) and has_TD_hit(event, d2),    # 3 TD hit
-        lambda: part.GetDoca() < 1,                                 # 4 DOCA
+        # 2: the PR 1540 vertex finder makes vertices of any number of tracks and charges, older reco only +- pairs
+        lambda: len(d) == 2 and event.RecoTracks[d1].charge() * event.RecoTracks[d2].charge() < 0,
+        lambda: good(d1) and good(d2),                              # 3 nDoF>25 & chi2/ndf<5 & p>1GeV
+        lambda: has_TD_hit(event, d1) and has_TD_hit(event, d2),    # 4 TD hit
+        lambda: part.GetDoca() < 1,                                 # 5 DOCA
         lambda: (dist2InnerWall(vtx, sgeo) > dist2iWall and dist2Entrance(vtx, ShipGeo) > 20
-                 and is_in_fiducial(part, event, sgeo, ShipGeo)),   # 5 fiducial
-        lambda: impact_parameter(vtx, mom, ShipGeo) < 250,          # 6 IP<250
-        lambda: impact_parameter(vtx, mom, ShipGeo) < (               # 7 IP<10 (semilep) / IP<IP(z) (dilep)
+                 and is_in_fiducial(part, event, sgeo, ShipGeo)),   # 6 fiducial
+        lambda: impact_parameter(vtx, mom, ShipGeo) < 250,          # 7 IP<250
+        lambda: impact_parameter(vtx, mom, ShipGeo) < (               # 8 IP<10 (semilep) / IP<IP(z) (dilep)
             dileptonic_ip_tresh(vtx, ShipGeo) if finalstate == 'dileptonic' else 10),
     )
     for n, cut in enumerate(cuts):
@@ -937,22 +953,24 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
         if len(event.Particles) > 0:
             infos, n_pass = [], []
             for part in event.Particles:
+                h['nDaughters'].Fill(part.GetNDaughters(), weight)
                 orig = pair_origin(event, part)
-                pid = {1: 'lepton-lepton', 2: 'lepton-hadron'}.get(int(pid_decision(event, part)), 'other PID')
+                pid_code = pid_decision(event, part) if part.GetNDaughters() == 2 else -1
+                pid = {1: 'lepton-lepton', 2: 'lepton-hadron'}.get(int(pid_code), 'other PID')
                 infos.append((w_soft if orig == 'soft' else weight, pid, orig))
                 n_passed, vtx = candidate_cuts_passed(event, part, sgeo, ShipGeo)
                 n_pass.append(n_passed)
-                if n_passed >= 3:  # reached the fiducial cut: distance to inner wall vs z vertex
+                if n_passed >= 4:  # reached the fiducial cut: distance to inner wall vs z vertex
                     h['Dist2WallvsVtx_z'].Fill(dis_track(event).GetStartZ(), dist2InnerWall(vtx, sgeo))
             count(1, infos)  # has reco candidate
-            # steps 2-7: the event passes a cut if any candidate passes it and all cuts before it
+            # steps 2-8: the event passes a cut if any candidate passes it and all cuts before it
             for step in range(2, 2 + max(n_pass)):
                 count(step, [i for i, n in zip(infos, n_pass) if n >= step - 1])
 
             if max(n_pass) == N_CANDIDATE_CUTS and len(event.Particles) == 1:
                 sel_info = [infos[0]]
                 weight = infos[0][0]  # from here on only this candidate: histograms get its weight
-                count(8, sel_info)  # exactly 1 reco candidate, and it passed all cuts above
+                count(9, sel_info)  # exactly 1 reco candidate, and it passed all cuts above
                 selected_candidate = event.Particles[0]
                 selected_vtx = ROOT.TVector3()
                 selected_candidate.GetVertex(selected_vtx)
@@ -967,7 +985,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                 elif finalstate == 'semileptonic':
                     pid_satisfied = int(pid_code) in (2, 3)
                 if pid_satisfied:
-                    count(9, sel_info)  # incl. final state PID
+                    count(10, sel_info)  # incl. final state PID
 
         #extrapolation veto
         if pid_satisfied:
@@ -1116,7 +1134,7 @@ def Main_function():
             jobDir = os.path.relpath(os.path.dirname(reco_file), current_path)
             f = None
             try:
-                geo_file = os.path.join(os.path.dirname(sim_file), 'geo_' + os.path.basename(sim_file))
+                geo_file = os.path.join(os.path.dirname(sim_file), 'geo_' + os.path.basename(sim_file).removeprefix('sim_'))
                 if not os.path.exists(sim_file):
                     print(f'Missing sim file {sim_file}, skipping.')
                     continue

@@ -33,17 +33,18 @@ region_labels = ['helium','LiSc','inner_wall','outer_wall','rib','UBT']
 selection_steps = [
     'DIS in region',                                  # 0
     'has reco candidate',                             # 1
-    'nDoF>25 & chi2/ndf<5 & p>1GeV',                  # 2
-    'TD hit (both tracks)',                           # 3
-    'DOCA<1cm',                                       # 4
-    'fiducial (walls>5cm, entrance>20cm, 4 stations)',# 5
-    'IP<250cm',                                       # 6
-    'IP<10cm (semilep) / IP<IP(z) (dilep)',           # 7
-    'exactly 1 reco candidate',                       # 8
-    'incl. final state PID',                          # 9
-    'SBT extrapolation veto',                         # 10
-]                                                     # 11: 'mass > 0.15 GeV', appended with --mass_cut
-STEP_VETO = 10
+    '2 tracks, opposite charge',                      # 2
+    'nDoF>25 & chi2/ndf<5 & p>1GeV',                  # 3
+    'TD hit (both tracks)',                           # 4
+    'DOCA<1cm',                                       # 5
+    'fiducial (walls>5cm, entrance>20cm, 4 stations)',# 6
+    'IP<250cm',                                       # 7
+    'IP<10cm (semilep) / IP<IP(z) (dilep)',           # 8
+    'exactly 1 reco candidate',                       # 9
+    'incl. final state PID',                          # 10
+    'SBT extrapolation veto',                         # 11
+]                                                     # 12: 'mass > 0.15 GeV', appended with --mass_cut
+STEP_VETO = 11
 
  # add combined cut as last step, with different name if not applying cuts
 sbt_region_names = {'LiSc','VetoInnerWall','VetoOuterWall','VetoLongitRib'}
