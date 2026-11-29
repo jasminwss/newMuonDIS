@@ -3,3 +3,5 @@
 2026-11-23 00:05:07  reco   cluster=13215057  mode=full jobs=3  branch=latest commit=c29d044f3
 2026-11-23 12:47:29  ana    cluster=13219785  channels=partialreco,fullreco files=113 list=filelist_20261123_124727.txt test=true  branch=latest commit=c29d044f3 script=8ff8be39
 2026-11-24 09:51:12  reco   cluster=13224162  mode=full jobs=115  branch=pr1540 commit=6d8e48575
+2026-11-24 11:08:56  ana    cluster=13224214  channels=partialreco,fullreco files=115 list=filelist_20261124_110854.txt test=false  branch=pr1540 commit=6d8e48575 script=0bb80f45
+2026-11-24 12:43:02  rm     cluster=13215057  job=13215057.2 chunk04050 removed (busy event) -> /eos/user/j/jaweiss/newMuonDIS/full_SBT_reco_261112 incomplete (114/115), see INCOMPLETE.txt there

@@ -24,7 +24,7 @@ load_config() {
     NAME=$1
     PROD_DIR=$ROOT/$NAME
     [ -f "$PROD_DIR/config.sh" ] || die "unknown production '$NAME', available: $(productions | tr '\n' ' ')"
-    unset INPUT_SELECT CHUNK  # optional settings, must not leak from the previous production in status
+    unset INPUT_SELECT CHUNK EVENTS  # optional settings, must not leak from the previous production in status
     # shellcheck source=/dev/null
     source "$PROD_DIR/config.sh"
     BATCH=newMuonDIS_$NAME
@@ -50,7 +50,8 @@ units() {  # reco jobs as input,reco_file,first_event,n_events (0 = all): one pe
     while read -r f; do
         base="$(outdir_of "$f")/$(basename "${f%.root}")"
         if [ -z "${CHUNK:-}" ]; then echo "$f,${base}_rec.root,0,0"; continue; fi
-        n=$(jq -r '.filter.events_selected // empty' "${f%.root}.json" 2> /dev/null || true)
+        # EVENTS in config.sh: event count for inputs without .json (unfiltered replay files)
+        n=${EVENTS:-$(jq -r '.filter.events_selected // empty' "${f%.root}.json" 2> /dev/null || true)}
         [[ $n =~ ^[0-9]+$ ]] || { echo "ERROR: no event count (.filter.events_selected) in ${f%.root}.json" >&2; return 1; }
         for ((first = 0; first < n; first += CHUNK)); do
             printf '%s,%s_chunk%05d_rec.root,%d,%d\n' "$f" "$base" "$first" "$first" "$CHUNK"
@@ -156,10 +157,11 @@ cmd_reco() {
     # create the output folders here, not in hundreds of jobs at once (mkdir race on EOS)
     cut -d, -f2 "$joblist" | xargs -n1 dirname | sort -u | xargs mkdir -p || echo "WARNING: could not create all output folders, the jobs will try themselves"
     # the analysis needs sim and geo next to the reco files; reco.sh reads the input directly, so copy them here, once
-    local d src
+    local d b src
     while read -r f; do
         d=$(outdir_of "$f")
-        for src in "$f" "$(dirname "$f")/geo_$(basename "$f")"; do
+        b=$(basename "$f")
+        for src in "$f" "$(dirname "$f")/geo_${b#sim_}"; do  # replay outputs: sim_X.root comes with geo_X.root
             [ -f "$d/$(basename "$src")" ] && continue
             { cp "$src" "$d/$(basename "$src").part" && mv "$d/$(basename "$src").part" "$d/$(basename "$src")"; } \
                 || echo "WARNING: could not copy $src to $d, the analysis needs it there"

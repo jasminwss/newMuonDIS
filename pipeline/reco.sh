@@ -17,7 +17,7 @@ FIRST=${4:-0}
 NEVENTS=${5:-0}
 
 NAME=$(basename "$INPUT")
-GEO="$(dirname "$INPUT")/geo_$NAME"
+GEO="$(dirname "$INPUT")/geo_${NAME#sim_}"   # replay outputs: sim_X.root comes with geo_X.root
 REC_NAME="${NAME%.root}_rec.root"   # name ShipReco.py gives its output (in the working dir)
 OUTDIR=$(dirname "$REC_FILE")
 RANGE=()
