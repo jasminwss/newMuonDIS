@@ -280,6 +280,8 @@ if channel == "partialreco":
     # should be changed 
     finalstate='dileptonic'
     options_tag += 'dilep_'
+    if partial_IP_cut:  # replaces IP(z) in step 8, see step8_ip_cut
+        selection_steps[8] = f'IP<10 (semilep) / IP<{partial_IP_cut}cm (dilep)'
 elif channel == "fullreco":
     print(f"Fully Reco. (l π) channel Analysis starts now ")
     ip_cut=10
@@ -689,6 +691,12 @@ def has_TD_hit(event, track_index):
 
 N_CANDIDATE_CUTS = 7  # cutflow steps 2-8
 
+def step8_ip_cut(vtx, ShipGeo):
+    """IP cut of step 8 (cm): 10 for semilep; for dilep --partial_IP_cut if given, else IP(z)."""
+    if finalstate != 'dileptonic':
+        return 10
+    return partial_IP_cut if partial_IP_cut else dileptonic_ip_tresh(vtx, ShipGeo)
+
 def candidate_cuts_passed(event, part, sgeo, ShipGeo):
     """(number of the candidate cuts, steps 2-8, passed in a row, candidate vertex)."""
     vtx = ROOT.TVector3()
@@ -711,8 +719,7 @@ def candidate_cuts_passed(event, part, sgeo, ShipGeo):
         lambda: (dist2InnerWall(vtx, sgeo) > dist2iWall and dist2Entrance(vtx, ShipGeo) > 20
                  and is_in_fiducial(part, event, sgeo, ShipGeo)),   # 6 fiducial
         lambda: impact_parameter(vtx, mom, ShipGeo) < 250,          # 7 IP<250
-        lambda: impact_parameter(vtx, mom, ShipGeo) < (               # 8 IP<10 (semilep) / IP<IP(z) (dilep)
-            dileptonic_ip_tresh(vtx, ShipGeo) if finalstate == 'dileptonic' else 10),
+        lambda: impact_parameter(vtx, mom, ShipGeo) < step8_ip_cut(vtx, ShipGeo),  # 8 IP<10 (semilep) / IP<IP(z) or partial_IP_cut (dilep)
     )
     for n, cut in enumerate(cuts):
         if not cut():
