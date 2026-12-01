@@ -1,60 +1,83 @@
-# SBT extrapolation veto with ACTS tracks: known problems
+# SBT extrapolation veto: GenFit vs ACTS
 
-As of 2026-11-22. Concerns `extrapolateTrackToSBT_acts` in `dis-analysis-newmudis.py`, which replaced the GenFit
-function `extrapolateTrackToSBT` when the analysis became ACTS-only.
+As of 2026-12-01. Compares `extrapolateTrackToSBT` in `dis-analysis-newmudis.py` (ACTS tracks, straight line) with
+`extrapolateTrackToSBT` in `MuonBackground/FS_26.10/dis-analysis-git.py` (GenFit tracks, RK with field), and
+describes how the ACTS version could propagate through the magnetic field.
 
-## How the two versions work
+## Current state
 
-**Old (GenFit, computed in the analysis):**
-1. Propagate the track with GenFit RK **backwards** from its first fitted state, up to 60 m in 300 steps.
-2. Stop at the first entry into an SBT volume (`LiSc`, `VetoInnerWall`, `VetoOuterWall`, ribs): the entry point.
-3. Collect **all** fired SBT digi hits within 320 cm (3D) of the entry point.
-4. Veto if **any** of them has Eloss above the threshold.
+| | GenFit (`dis-analysis-git.py:830`) | ACTS (`dis-analysis-newmudis.py:864`) |
+|---|---|---|
+| Track | `event.FitTracks[i]` | `event.RecoTracks[i]` (read via `track_fit` / `shipTrackAccess.track_info`) |
+| Start state | `getFittedState(0)`: GenFit state at the first measurement | ACTS parameters at the first measurement (`referenceSurfaceStrategy = first`, `ActsStrawTracker.cxx:506`) |
+| Fit quality | skip if `not isFitConverged()` or `ndf <= 0` | none: only converged ACTS fits are stored, `ndf` is not checked |
+| Propagation | `RKTrackRep.extrapolateToPoint`, with field and material effects | straight line, no field, no material |
+| Step direction | updated every step from the propagated momentum (follows a curved track) | fixed, `−p̂` of the start state |
+| Particle hypothesis | `fstate.getPDG()` (charge and mass from the fit) | not needed for a straight line |
+| Range | 60 m backwards in 300 steps (20 cm) | same |
+| SBT entry | first step whose node starts with `LiSc`, `VetoInnerWall`, `VetoOuterWall`, `VetoVerticalRib`, `VetoLongitRib` | same (`SBT_VOLUMES`), via `gGeoManager.FindNode` |
+| Extrapolation failure | exception ends the loop, no hits | cannot fail |
+| No SBT volume reached | no hits; one more `extrapolateToPoint` to the boundary, but its result is not used | no hits |
+| Hit matching | all fired digi hits within 320 cm (3D) of the entry point | same |
+| Cell efficiency | 99 % per cell (`sbt_cell_fired`), applied before the distance cut | same |
+| Trajectory output | `xs/ys/zs` | same |
+| Veto decision (`SBTVeto`, `cutSBTDIS`, `cutSBTDISiny`) | in the caller, unchanged | same |
 
-**New (ACTS, read from the reco output):** uses the `VetoHitOnTrack` branch, filled by `calculateSBTDOCA`
-(`FairShip/python/strawReco.py`):
-1. In reco, the track is propagated with ACTS to the constant-z plane of **every** SBT hit, and the xy distance in
-   that plane is computed (`ActsStrawTracker::DistanceToHit`).
-2. Only the **single closest** hit per track is stored (entry k belongs to `goodTracks[k]`).
-3. The analysis uses this hit if it is closer than 320 cm and the cell fired (99 % cell efficiency, `sbt_cell_fired`).
+So the only physical differences are the propagation (field and material) and the missing fit-quality check. Between
+the decay vessel and station 1 the field should be small (the spectrometer magnet sits between T2 and T3, and the
+ACTS reco itself looks for a field-free z there, `fieldFreeZ`, `ActsStrawTracker.cxx:246`). This has **not** been
+checked in the field map.
 
-## Problems
+Analysis results from before 2026-12-01 used an older ACTS version (`extrapolateTrackToSBT_acts`) without any
+extrapolation: it took the single closest SBT hit from the reco branch `VetoHitOnTrack` (`calculateSBTDOCA` in
+`strawReco.py`, xy distance in the z plane of each hit). That vetoed less: one hit per track instead of all hits in
+the tolerance, a dead closest cell meant no veto, and hits in both directions along the track could match.
 
-| # | Problem | Old | New | Effect |
-|---|---|---|---|---|
-| 1 | Hits per track | all within tolerance | exactly one | If the closest hit has low Eloss but a neighbouring cell is above threshold, the event is **not** vetoed |
-| 2 | Dead cell (1 %) | other hits can still veto | no veto at all for this track | fewer vetoes |
-| 3 | Direction | backwards (upstream) only | any z plane, both directions | the closest hit can be one the track never crossed |
-| 4 | Distance | 3D to the SBT entry point | xy in the z plane of the hit | not comparable; 320 cm is very loose for both (one SBT cell is ~80 cm long) |
-| 5 | Tracks | every daughter | only tracks in `goodTracks` | a daughter not in `goodTracks` has no veto hit |
-| 6 | Propagation | GenFit RK with field | ACTS with field | new is better here |
-| 7 | Trajectory output | `xs/ys/zs` filled | empty | trajectory plots of the veto are no longer possible |
+## Why there is no ACTS propagation in the analysis
 
-Overall the new version vetoes **less**: more background events survive the SBT veto. This is conservative, but
-the veto efficiency is not comparable with earlier (GenFit) results.
+The ACTS propagator with field lives in `ActsStrawTracker`, which only exists during reco and keeps the tracks in
+memory. The reco file only stores position, momentum, charge and covariance per track. The analysis therefore has no
+ACTS extrapolator. GenFit is still loaded in FairShip_pr1540 (`shipRoot_conf`), so its RK propagator can be used
+instead, seeded with the ACTS state.
 
-## Proposed solution
+## Plan: RK propagation with field
 
-Rebuild the old logic in the analysis, without GenFit:
+1. **Set up the field once per geometry**, copying `initial_AnalysisContext` from `dis-analysis-git.py:752`:
+   - field map from the geofile (`ShipGeo.Bfield.fieldMap`), with a warning and fallback if it is missing;
+   - `os.environ['VMCWORKDIR'] = $FAIRSHIP`, so the relative map path resolves;
+   - `ShipGeo.EmuMagnet = AttrDict({'MagneticField': False})` if missing (`addVMCFields` needs it; import `AttrDict`
+     from `ShipGeoConfig`);
+   - `geomGeant4.addVMCFields(ShipGeo, '', True, withVirtualMC=False)`;
+   - `genfit.TGeoMaterialInterface` → `MaterialEffects.init`, with `ROOT.SetOwnership(geoMat, False)` (otherwise a
+     segfault in `MaterialEffects::stepper`);
+   - `genfit.FairShipFields` with the global field → `FieldManager.init`.
 
-1. Take position and momentum of the ACTS track at its reference point (`track_info(event.RecoTracks[i], True).pos/.mom`).
-2. Go **backwards along a straight line**. Between the decay volume and T1 there is practically no magnetic field
-   (the spectrometer magnet sits between T2 and T3), so a straight line is a good approximation.
-3. Find the first entry into an SBT volume with the TGeo navigator (`FindNode` along the line, as in the old
-   version), and fill `xs/ys/zs` on the way.
-4. Collect **all** fired `Digi_SBTHits` within the tolerance of the entry point (3D, as before).
-5. Keep the rest of the veto unchanged (`valid_hits`, `cutSBTDIS`, `cutSBTDISiny`, `SBTVeto` threshold).
+   Call it where the geofile is loaded (`if not sgeo:` block, `dis-analysis-newmudis.py` around line 1168). Every file
+   of a production shares one geometry, so once per job is enough.
 
-About 20 lines; `extrapolateTrackToSBT_acts` keeps its interface `(hits, xs, ys, zs)`.
+2. **Seed an `RKTrackRep` from the ACTS track** in `extrapolateTrackToSBT`:
+   ```python
+   fit = track_fit(event, fitIndex)
+   charge = event.RecoTracks[fitIndex].charge()
+   rep = ROOT.genfit.RKTrackRep(-13 * charge)   # muon hypothesis; the sign sets the bending direction
+   state = ROOT.genfit.StateOnPlane(rep)
+   rep.setPosMom(state, fit.pos, fit.mom)
+   ```
+   Then run the GenFit loop unchanged: step `ds = −20 cm` along `state.getMom().Unit()`, `extrapolateToPoint(state,
+   target, False)`, `FindNode` at every step, stop at the first SBT volume, catch exceptions. Hit matching stays as it
+   is now. The mass hypothesis only changes the energy loss; the charge sign matters for the bending.
 
-Also worth doing:
-- **Revisit the tolerance:** 320 cm is four SBT cell lengths. Check the distribution of the distance between the
-  entry point and the closest fired hit for DIS events in the SBT before choosing a value.
-- **Cross-check:** for a test sample, count vetoed events with the new straight-line version and with
-  `VetoHitOnTrack`, and look at the events where they disagree.
+3. **Optionally add the fit-quality check** `fit.ndf > 0`, to match GenFit.
+
+4. **Validate before switching:** on a test sample (`./prod <prod> ana --test`), run straight line and RK side by side
+   and compare the entry points (Δx, Δy, Δz) and the veto decisions per event. If they agree, the straight line is
+   enough and RK only costs time.
+
+Effort: about 30 extra lines. Costs: clearly slower than the straight line (RK steps with material lookups), a
+dependency on `geomGeant4` and the field map in the job, and the known segfault trap in the GenFit setup.
 
 ## Not checked
 
-- That the field before T1 is negligible: concluded from the geometry, not checked in the field map.
-- Where exactly the ACTS reference point of `RecoTrack` lies (first measurement or perigee). If it is far
-  downstream, the straight line becomes longer and less accurate.
+- The size of the residual field between the decay vessel and station 1 (field map not inspected).
+- How often the straight line and RK disagree on the veto decision.
+- Whether `-13 * charge` is the right hypothesis for every daughter (pions, electrons): it only affects energy loss.

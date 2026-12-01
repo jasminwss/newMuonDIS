@@ -861,30 +861,38 @@ def fit_mom_mag(event, idx):
     mom = track_fit(event, idx).mom
     return mom.Mag() if mom is not None else 0.0
 
-def extrapolateTrackToSBT_acts(event, fitIndex, tol_cm=320.0, Digi_SBTHits=None):
+SBT_VOLUMES = ("LiSc", "VetoInnerWall", "VetoOuterWall", "VetoVerticalRib", "VetoLongitRib")
+
+def extrapolateTrackToSBT(event, fitIndex, tol_cm=320.0, back_dist_m=60, n_steps=300, Digi_SBTHits=None):
     """
-    SBT hit of an ACTS track: no extrapolation (there is no RK propagator for ACTS tracks in python), the
-    SBT hit linked to the track in reco is used (VetoHitOnTrack, closest SBT hit by DOCA of the ACTS track,
-    entry k belongs to goodTracks[k]); it counts if it lies within tol_cm.
-    Returns (hits, xs, ys, zs); xs/ys/zs stay empty (no trajectory points).
+    Same logic as extrapolateTrackToSBT of MuonBackground/FS_26.10/dis-analysis-git.py (GenFit), for ACTS tracks:
+    start at the fitted state at the first measurement (RecoTracks x,y,z / px,py,pz), step backwards in n_steps
+    over back_dist_m, stop at the first step inside an SBT volume and take all fired digi hits within tol_cm of it.
+    Straight line instead of GenFit's RK: the region between vessel and station 1 is field free (ACTS fieldFreeZ).
+    Returns (hits, xs, ys, zs); no SBT volume reached -> no hits.
     """
-    good = list(event.goodTracks)
-    if fitIndex not in good:
+    fit = track_fit(event, fitIndex)
+    if fit.pos is None or fit.mom is None or fit.mom.Mag() == 0:
         return [], [], [], []
-    k = good.index(fitIndex)
-    links = event.VetoHitOnTrack
-    if k >= len(links):
-        return [], [], [], []
-    link = links[k]
-    hit_id = link.GetHitID()
-    if hit_id < 0 or link.GetDist() >= tol_cm:
-        return [], [], [], []
+    p = ROOT.TVector3(fit.pos)
+    step = -fit.mom.Unit() * (back_dist_m * 100 / float(n_steps))
+    xs = []; ys = []; zs = []
+    predPos = None
+    for i in range(n_steps + 1):
+        xs.append(p.X()); ys.append(p.Y()); zs.append(p.Z())
+        node = ROOT.gGeoManager.FindNode(p.X(), p.Y(), p.Z())
+        if node and node.GetName().startswith(SBT_VOLUMES):
+            predPos = ROOT.TVector3(p)
+            break
+        p += step
+    if predPos is None:
+        return [], xs, ys, zs
+
     if Digi_SBTHits is None:
         Digi_SBTHits = event.Digi_SBTHits
-    hit = Digi_SBTHits[hit_id]
-    if not sbt_cell_fired(event, hit.GetDetectorID()):
-        return [], [], [], []
-    return [hit], [], [], []
+    hits_in_tol = [hit for hit in Digi_SBTHits
+                   if sbt_cell_fired(event, hit.GetDetectorID()) and (hit.GetXYZ() - predPos).Mag() < tol_cm]
+    return hits_in_tol, xs, ys, zs
 
 
 def Digi_Hit_beforeCutSBT(hit, cutSBTDIS, ShipGeo): #maybe this could be changed by using hit.GetXYZ()
@@ -998,7 +1006,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
             #print("Track indices of the two daughter tracks:", track_index_first, track_index_last)
 
             for tr in [track_index_first,track_index_last]:
-                bestHit,xs_, ys_, zs_= extrapolateTrackToSBT_acts(event,tr)
+                bestHit,xs_, ys_, zs_= extrapolateTrackToSBT(event,tr)
                 xs.append(xs_)
                 ys.append(ys_)
                 zs.append(zs_)

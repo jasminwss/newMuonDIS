@@ -49,11 +49,11 @@ grep -L SUCCESS $P/logs/reco/reco_<cluster>_*.out      # no output = all jobs su
 ## Analysis
 
 ```bash
-./prod $P ana --dry-run       # shows the two jobs (partialreco, fullreco)
+./prod $P ana --dry-run       # shows the 27 jobs (18 partialreco, 9 fullreco variants)
 ./prod $P ana                 # both channels; or: ./prod $P ana fullreco
 ```
 
-`ana` writes the reco files of the selected inputs to `logs/ana/filelist_<time>.txt` and passes this list to the script (`--filelist`). It does not start while analysis jobs are running, or while a selected file has no reco yet and reco jobs are still in the queue. Reco jobs for files that are not selected do not block it. If reco files are missing, it prints a warning. The analysis runs with `--cut --PID --dist2iWall 5`, like `MuonBackground/FS_26.10/ana_acts`. The results are in `$EOS_BASE/analysis/<production>_cut_.../`, containing `plots.root`, the tables and `plots_*/`.
+`ana` writes the reco files of the selected inputs to `logs/ana/filelist_<time>.txt` and passes this list to the script (`--filelist`). It does not start while analysis jobs are running, or while a selected file has no reco yet and reco jobs are still in the queue. Reco jobs for files that are not selected do not block it. If reco files are missing, it prints a warning. The analysis runs with `--cut --PID --dist2iWall 5` (caloPID always), like `MuonBackground/FS_26.10/ana_acts`, as one job per variant: {none, `--cutSBTDIS 500`, `--cutSBTDISiny`} × {no veto, `--SBTVeto 45`, `--SBTVeto 90`}, partialreco each also with `--partial_IP_cut 250` (list in `logs/ana/variants_<time>.txt`, logs `ana_<channel>_<cluster>_<job>.out`). The results are in `$ANA_OUT/<production>_cut_.../` (`ANA_OUT` from `config.sh`, default `$EOS_BASE/analysis`; `unfiltered_reco_onlySBTDIS` uses `.../261125/production/analysis`), containing `plots.root`, the tables and `plots_*/`.
 
 The script is `analysis/dis-analysis-newmudis.py`, a copy of `MuonBackground/FS_26.10/dis-analysis-git-acts.py`. The cutflow and the tables come from its own copy `analysis/selectionsteps_newmudis.py` (not `MuonBackground/selectionsteps.py`); the other helper modules (`detector_layout`, ...) still come from `MuonBackground`. Compared with the original, these things are changed for the files of the newMuDIS generator:
 - **DIS vertex:** start point of the last MCTrack with `mother == 0`, i.e. a DIS daughter. `MCTrack[0]` is the incoming muon and starts further upstream. The first daughters can be soft particles of the muon, whose `fW` equals the muon weight.
@@ -105,7 +105,7 @@ newMuonDIS/
 │   └── OPEN_QUESTIONS.md          open questions on weights and counting
 ├── pipeline/
 │   ├── reco.sh/.sub      reco of one input file (ACTS + calo PID)
-│   └── ana.sh/.sub       analysis of one production, one job per channel
+│   └── ana.sh/.sub       analysis of one production, one job per channel and variant
 └── <production>/
     ├── config.sh         FairShip worktree, branch, input, output folder
     ├── submissions.log   which cluster ran with which commit

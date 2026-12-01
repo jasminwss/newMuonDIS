@@ -1,10 +1,11 @@
-# Filled in by ../prod: PIPELINE, PROD_DIR, FAIRSHIP, SCRIPT, FILELIST, OUTDIR, TAG, BATCH, CHANNELS, EXTRA (optional)
+# Filled in by ../prod: PIPELINE, PROD_DIR, FAIRSHIP, SCRIPT, FILELIST, OUTDIR, TAG, BATCH, VARIANTS, EXTRA (optional)
+# VARIANTS: file with one job per line, "<channel>, <script options>"
 executable = $(PIPELINE)/ana.sh
-arguments  = "$(FAIRSHIP) $(SCRIPT) $(FILELIST) $(OUTDIR) $(TAG) $(CHANNEL) $(EXTRA)"
+arguments  = "$(FAIRSHIP) $(SCRIPT) $(FILELIST) $(OUTDIR) $(TAG) $(CHANNEL) '$(OPTS)' $(EXTRA)"
 
 initialdir = $(PROD_DIR)/logs/ana
-output     = ana_$(CHANNEL)_$(Cluster).out
-error      = ana_$(CHANNEL)_$(Cluster).err
+output     = ana_$(CHANNEL)_$(Cluster)_$(Process).out
+error      = ana_$(CHANNEL)_$(Cluster)_$(Process).err
 log        = ana_$(Cluster).log
 batch_name = $(BATCH)
 
@@ -23,4 +24,4 @@ max_retries    = 2
 requirements   = (OpSysAndVer =?= "AlmaLinux9") && (Machine =!= LastRemoteHost)
 +REQUIRED_OS   = "AlmaLinux9"
 
-queue CHANNEL in ($(CHANNELS))
+queue CHANNEL, OPTS from $(VARIANTS)

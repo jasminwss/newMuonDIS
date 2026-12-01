@@ -24,13 +24,13 @@ load_config() {
     NAME=$1
     PROD_DIR=$ROOT/$NAME
     [ -f "$PROD_DIR/config.sh" ] || die "unknown production '$NAME', available: $(productions | tr '\n' ' ')"
-    unset INPUT_SELECT CHUNK EVENTS  # optional settings, must not leak from the previous production in status
+    unset INPUT_SELECT CHUNK EVENTS ANA_OUT  # optional settings, must not leak from the previous production in status
     # shellcheck source=/dev/null
     source "$PROD_DIR/config.sh"
     BATCH=newMuonDIS_$NAME
     ANA_BATCH=newMuonDIS_${NAME}_ana
     ANA_SCRIPT=$ROOT/analysis/dis-analysis-newmudis.py
-    ANA_OUT=$EOS_BASE/analysis
+    ANA_OUT=${ANA_OUT:-$EOS_BASE/analysis}
 }
 
 inputs() {  # input sim files, one per line; with INPUT_SELECT only those whose .json matches that jq filter
@@ -216,14 +216,31 @@ cmd_ana() {
     fi
     echo "$NAME: analysis of $((total - missing)) reco files${INPUT_SELECT:+ (inputs selected by .json: $INPUT_SELECT)}, channels: $channels"
 
+    # one job per channel and variant: {no cut, cutSBTDIS 500, cutSBTDISiny} x {no veto, SBTVeto 45, 90}, partialreco also with --partial_IP_cut 250
+    local variants=${filelist/filelist_/variants_} g v ip
+    : > "$variants"
+    for c in $channels; do
+        local ips=('')
+        [ "$c" = partialreco ] && ips+=('--partial_IP_cut 250')
+        for g in '' '--cutSBTDIS 500' '--cutSBTDISiny'; do
+            for v in '' '--SBTVeto 45' '--SBTVeto 90'; do
+                for ip in "${ips[@]}"; do
+                    # shellcheck disable=SC2086  # word splitting drops the empty parts
+                    printf '%s, %s\n' "$c" "$(echo $g $v $ip)" >> "$variants"
+                done
+            done
+        done
+    done
+    echo "$(wc -l < "$variants") jobs (channel, options): $variants"
+
     local vars=(PIPELINE="$PIPELINE" PROD_DIR="$PROD_DIR" FAIRSHIP="$FAIRSHIP" SCRIPT="$ANA_SCRIPT" FILELIST="$filelist"
-        OUTDIR="$ANA_OUT" TAG="${NAME}_" BATCH="$ANA_BATCH" CHANNELS="$channels")
+        OUTDIR="$ANA_OUT" TAG="${NAME}_" BATCH="$ANA_BATCH" VARIANTS="$variants")
     [ "$TEST" = true ] && vars+=(EXTRA="--test")
     if [ "$DRY_RUN" = true ]; then
         echo "--- dry run, file list: $(head -1 "$filelist") ..."
         condor_submit -dry-run - "$PIPELINE/ana.sub" "${vars[@]}" 2> /dev/null \
             | grep -E '^(Arguments|Cmd|Iwd|JobFlavour|RequestMemory) ?=' || true
-        rm -f "$filelist"
+        rm -f "$filelist" "$variants"
         return
     fi
 
@@ -234,7 +251,7 @@ cmd_ana() {
     printf '%s  %-6s cluster=%-9s channels=%s files=%s list=%s test=%s  branch=%s commit=%s script=%s\n' "$(date '+%F %T')" ana "$cluster" \
         "$(tr ' ' , <<< "$channels")" "$((total - missing))" "$(basename "$filelist")" "$TEST" "$BRANCH" \
         "$(git -C "$FAIRSHIP" rev-parse --short HEAD)" "$(md5sum < "$ANA_SCRIPT" | cut -c1-8)" >> "$PROD_DIR/submissions.log"
-    echo "Output: $ANA_OUT/${NAME}_cut_.../   Progress: ./prod status"
+    echo "Output: $ANA_OUT/${NAME}_cut_.../ (one folder per variant)   Progress: ./prod status"
 }
 
 failed_logs() {  # <step> <cluster>: finished logs of that cluster without SUCCESS
@@ -267,7 +284,7 @@ cmd_status() {
             echo "      last: $last"
             cluster=$(grep -oP 'cluster=\K[0-9]+' <<< "$last")
             failed=$(failed_logs ana "$cluster")
-            [ "$failed" -eq 0 ] || echo "      $failed finished logs without SUCCESS: grep -L SUCCESS $NAME/logs/ana/ana_*_${cluster}.out"
+            [ "$failed" -eq 0 ] || echo "      $failed finished logs without SUCCESS: grep -L SUCCESS $NAME/logs/ana/ana_*_${cluster}_*.out"
         fi
     done
 }
