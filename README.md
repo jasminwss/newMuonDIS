@@ -63,6 +63,10 @@ The script is `analysis/dis-analysis-newmudis.py`, a copy of `MuonBackground/FS_
 - **Position plots** (`plots_*/<region>_pos.png`): they come from `MuonBackground/detector_layout.py`, not from `MuonBackground/dis_surviving_xyzplots.py`. There the decay volume is drawn fixed at z = −2500…2500 cm (old geometry), and the z axis ends at 3800 cm. `detector_layout.py` reads target, MHS, MS1–MS7, UBT, decay volume with SBT, T1–T4, magnet, TD and calo plane from the geo file. An SND is only drawn if the geometry contains one. In addition, the results folder contains `detector_layout.txt`: z start, z end, length and x/y extent of each component, read from the geo file. To look at the geometry only: `python3 ../MuonBackground/detector_layout.py <geo file> layout.png`.
 - **Input:** searches recursively for `*_rec.root`. The sim file (`X.root`) and the geometry (`geo_X.root`) must be in the same folder. Chunks `X_chunk<first>_rec.root` belong to `X.root` and are attached as a `TChain` in the order of `<first>`; the script stops on a gap or if the reco and sim event counts differ (with `--test` it takes the chunks from event 0 up to the first gap).
 
+### Split analysis (`ANA_PARTS`)
+
+With `ANA_PARTS=N` in `config.sh` (now only `full_SBTss`, N=10: one job would run 7–10 days) `ana` submits a DAG (`logs/ana/ana_<time>.dag`): each variant runs as N jobs `--nparts N --part i` (flavour testmatch), each on every i-th sim file of the full list (`SUMW_SAMPLES` from all files, so the weights are those of the full sample). A part writes its tables, `plots.root` and `state.pkl` (the raw counts, xyz points, ...) to `<result folder>/parts/<i>/`. When all parts of a variant are done, a merge job (`--nparts N --merge`) adds them up and writes the usual results to the result folder. Logs `ana_<channel>_<time>_<variant>[_merge]_<i>.out`. A failed part stops only its merge; `condor_submit_dag` of the rescue DAG (`ana_<time>.dag.rescue001`) runs the rest. With `--test` there is no split.
+
 ### Merging the analysed files
 
 `analysis/merge_reco.sh` merges the files of one analysis file list into a single sim/reco/geo triple, e.g. for sharing:

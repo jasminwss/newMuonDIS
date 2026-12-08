@@ -18,7 +18,7 @@ from array import array
 import numpy as np
 
 #from rootpyPickler import Unpickler
-import ROOT, os, sys, glob, re
+import ROOT, os, sys, glob, re, pickle
 # shared modules (selectionsteps, vertexeff) are the ones of MuonBackground; xyz plots from detector_layout.py (also in MuonBackground)
 sys.path.insert(0, '/afs/cern.ch/work/j/jaweiss/private/MuonBackground')
 import shipRoot_conf  # loads the FairShip/Pythia libraries (and GenFit, still needed by some FairShip classes)
@@ -52,6 +52,9 @@ parser.add_argument('--cutSBTDIS', dest='cutSBTDIS', help='Argument to apply a c
 parser.add_argument('--cutSBTDISiny', dest='cutSBTDISiny', help='Removes sclices of the SBT using the slice_sides_SBT function. There, no IS can appear in the SBT but also hits in there cannot Veto. ', default=None, action='store_true', required=False) #and Helium DIS can appear everywhere
 parser.add_argument('--onlySBTDIS', dest='onlySBTDIS', help='Should be activated when only particles are considered with DIS in SBT', action='store_true', required=False)
 parser.add_argument('--tag', dest='tag', action='store', default='', help='add a tag to produced file name', required=False) # argument for giving additional tag to file name
+parser.add_argument('--nparts', type=int, default=None, help='split the sim files into NPARTS jobs (./prod with ANA_PARTS), needs --part or --merge')
+parser.add_argument('--part', type=int, default=None, help='analyse part PART (0..NPARTS-1) of the sim files: state.pkl and plots.root to <outdir>/<tag><options>/parts/<PART>/')
+parser.add_argument('--merge', action='store_true', default=False, help='add up the NPARTS parts into the usual results in <outdir>/<tag><options>/ (same options as the parts)')
 #parser.add_argument('--ip_cut', dest='ip_cut', help='argument to apply a cut on the impact parameter, ip in cm', default=None, action='store', required=False) ####new will be overwritten if a channel is chosen!
 # does not work anymore because ip_cut is set by choosing the channel
 parser.add_argument('--channel', dest='channel', help='argument to choose between fullreco and partialreco (applies ip cut automatically)', default=None, action='store', required=True)
@@ -72,6 +75,10 @@ sin2_cut.add_argument('--UBTdimension', dest='UBTdimension', help='Comma-separat
 options = parser.parse_args() # with that you can then access the arguments by options.argument[dest]
 if options.steel and options.SBTVeto:
     parser.error('--SBTVeto makes no sense with --steel: the steel support has no active SBT')
+if (options.part is not None or options.merge) != bool(options.nparts) or (options.part is not None and options.merge):
+    parser.error('--nparts needs exactly one of --part and --merge')
+if options.part is not None and not 0 <= options.part < options.nparts:
+    parser.error(f'--part must be in 0..{options.nparts - 1}')
 
 ana_part = 'muon'
 
@@ -1104,6 +1111,91 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
 
 
 
+# ---------- split analysis (--part / --merge, ./prod with ANA_PARTS) ----------#
+# A part saves everything the txt tables and xyz plots are made from in state.pkl (histograms: its plots.root);
+# --merge adds the parts into the empty accumulators of its own process and then writes the outputs as usual.
+XY_DICTS = ('xy_weight_sums', 'xy_weight_inside', 'xy_weight_outside', 'xy_weight_counts',
+            'xy_weight_inside_counts', 'xy_weight_outside_counts', 'xy_weight_outside_masses')
+
+def dump_state(path, n_files, exception_issues):
+    state = {
+        'SUMW_SAMPLES': SUMW_SAMPLES, 'n_files': n_files,
+        'counts': counts, 'counts_raw': counts_raw,
+        'mat_counts': dict(mat_counts), 'mat_counts_raw': dict(mat_counts_raw),  # defaultdict(lambda) does not pickle
+        'mat_not_in_region': mat_not_in_region, 'step_tab': step_tab,
+        'xy': {name: dict(getattr(selectionsteps, name)) for name in XY_DICTS},
+        'mu_origin_counts': mu_origin_counts, 'event_log_lines': event_log_lines, 'xyz_groups': xyz_groups,
+        'xsec_source': xsec_source, 'unclassified_DIS': unclassified_DIS,
+        'exception_issues': {k: str(v) for k, v in exception_issues.items()},
+    }
+    with open(path, 'wb') as fh:
+        pickle.dump(state, fh)
+    print(f"State of part {options.part} to {path}")
+
+def _add_rows(table, part):
+    for k, row in part.items():
+        table[k] = [a + b for a, b in zip(table.get(k, [0] * len(row)), row)]
+
+def merge_parts(base):
+    """Add the parts in <base>/parts/<i>/ into this process' accumulators and h. Returns the exception issues."""
+    global SUMW_SAMPLES
+    dirs = [os.path.join(base, 'parts', str(i)) for i in range(options.nparts)]
+    missing = [d for d in dirs if not os.path.exists(os.path.join(d, 'state.pkl'))]
+    if missing:
+        raise RuntimeError(f"{len(missing)} of {options.nparts} parts have no state.pkl (yet), e.g. {missing[:3]}")
+    issues, n_files = {}, 0
+    for d in dirs:
+        with open(os.path.join(d, 'state.pkl'), 'rb') as fh:
+            s = pickle.load(fh)
+        if SUMW_SAMPLES is None:
+            SUMW_SAMPLES = s['SUMW_SAMPLES']
+        if s['SUMW_SAMPLES'] != SUMW_SAMPLES:  # all parts must be weighted with the SUMW of all files
+            raise RuntimeError(f"{d}: SUMW_SAMPLES {s['SUMW_SAMPLES']} != {SUMW_SAMPLES} of part 0")
+        n_files += s['n_files']
+        for table, key in ((counts, 'counts'), (counts_raw, 'counts_raw'), (mat_counts, 'mat_counts'), (mat_counts_raw, 'mat_counts_raw')):
+            _add_rows(table, s[key])
+        for acc, key in ((mat_not_in_region, 'mat_not_in_region'), (xsec_source, 'xsec_source'), (unclassified_DIS, 'unclassified_DIS')):
+            acc.update(s[key])
+        for key, c in s['step_tab'].items():
+            m = step_tab.setdefault(key, _new_cell())
+            for k in ('ev', 'ev_w', 'ev_w2', 'pairs', 'pair_w', 'pair_w2'):
+                m[k] += c[k]
+            m['mu'] |= c['mu']  # distinct input muons: union, not sum
+            m['pid'].update(c['pid'])
+            m['orig'].update(c['orig'])
+        for name, part in s['xy'].items():
+            acc = getattr(selectionsteps, name)
+            for k, v in part.items():
+                acc[k] += v  # numbers add, the outside mass lists are joined
+        mu_origin_counts.extend(s['mu_origin_counts'])
+        event_log_lines.extend(s['event_log_lines'])
+        for key, g in s['xyz_groups'].items():
+            if key not in xyz_groups:
+                xyz_groups[key] = g
+                continue
+            m = xyz_groups[key]
+            for kind, planes in g['pts'].items():
+                for plane, (xs, ys) in planes.items():
+                    m['pts'][kind][plane][0] += xs
+                    m['pts'][kind][plane][1] += ys
+            m['has_ip'] = m['has_ip'] and g['has_ip']
+            m['files'] |= g['files']
+        issues.update(s['exception_issues'])
+        # histograms: the booked ones are still empty, add those of the part (same objects writeHists writes)
+        f = ROOT.TFile.Open(os.path.join(d, 'plots.root'))
+        if not f or f.IsZombie():
+            raise RuntimeError(f"cannot open {d}/plots.root")
+        for key, hist in h.items():
+            if not hasattr(hist, 'Class') or not any(t in hist.Class().GetName() for t in ('TH', 'TP')):
+                continue
+            o = f.Get(hist.GetName())
+            if not o:
+                raise RuntimeError(f"{d}/plots.root has no {hist.GetName()}")
+            hist.Add(o)
+        f.Close()
+    print(f"Merged {options.nparts} parts ({n_files} sim files) from {base}/parts, SUMW_SAMPLES = {SUMW_SAMPLES:.10g}")
+    return issues
+
 def Main_function():
     global h
     
@@ -1155,16 +1247,26 @@ def Main_function():
 
     # muon weights: sum of the prepareEvents records of all sim files (record ids are unique, a file is counted once)
     global SUMW_SAMPLES
-    records = {}
-    for _, sim_file, _ in sim_groups:
-        if os.path.exists(sim_file):
-            records.update(prepare_sumw(sim_file))
-    if not records:
-        print("No prepareEvents normalisation records in the sim files, cannot weight.")
-        return
-    SUMW_SAMPLES = sum(records.values())
-    print(f"SUMW_SAMPLES = {SUMW_SAMPLES:.10g} from {len(records)} prepareEvents records "
-          f"(SUMW_TOT/SUMW_SAMPLES = {SUMW_TOT / SUMW_SAMPLES:.6g})")
+    if options.merge:  # no event loop: only the geometry (for the layout), then add up the parts
+        sim_file = sim_groups[0][1]
+        fgeo = ROOT.TFile.Open(os.path.join(os.path.dirname(sim_file), 'geo_' + os.path.basename(sim_file).removeprefix('sim_')))
+        sgeo = fgeo["FAIRGeom"]
+        exception_issues = merge_parts(os.path.join(directory, tag + options_tag))
+        sim_groups = []
+    else:
+        records = {}
+        for _, sim_file, _ in sim_groups:
+            if os.path.exists(sim_file):
+                records.update(prepare_sumw(sim_file))
+        if not records:
+            print("No prepareEvents normalisation records in the sim files, cannot weight.")
+            return
+        SUMW_SAMPLES = sum(records.values())
+        print(f"SUMW_SAMPLES = {SUMW_SAMPLES:.10g} from {len(records)} prepareEvents records "
+              f"(SUMW_TOT/SUMW_SAMPLES = {SUMW_TOT / SUMW_SAMPLES:.6g})")
+        if options.part is not None:  # after SUMW_SAMPLES, so every part is weighted with that of all files
+            sim_groups = sim_groups[options.part::options.nparts]
+            print(f"Part {options.part} of {options.nparts}: {len(sim_groups)} sim files")
 
     global _dis_cache
     for current_path, sim_file, chunks in sim_groups:
@@ -1231,6 +1333,8 @@ def Main_function():
 
     # ... rest of existing code for saving histograms & tables...
     outdir = os.path.join(directory, tag + options_tag)
+    if options.part is not None:
+        outdir = os.path.join(outdir, 'parts', str(options.part))
     os.makedirs(outdir, exist_ok=True)
     output_base = os.path.join(outdir, '')  # ergibt outdir + '/' als Präfix
     # detector layout from the geometry: z start/end of every component as text, and for the xyz plots
@@ -1246,8 +1350,8 @@ def Main_function():
     persist_step_tables(output_base)
     ut.writeHists(h, output_base + 'plots.root')
     print(f"Histograms saved to {output_base + 'plots.root'}")
-    # Generate xyz scatter plots
-    if xyz_groups and layout:
+    # Generate xyz scatter plots (a part only saves the points, the merge draws them)
+    if xyz_groups and layout and options.part is None:
         print("Generating xyz position plots...")
         xyzplots.generate_plots_from_data(
         xyz_groups,
@@ -1265,6 +1369,8 @@ def Main_function():
     for key in keylist_colz:
         h[key].SetOption('COLZ')
     ut.writeHists(h, output_base + 'plots.root')
+    if options.part is not None:  # last: the merge takes a part with state.pkl as finished
+        dump_state(output_base + 'state.pkl', files, exception_issues)
     print('done')
 
 # ---------- run analysis ----------#

@@ -14,3 +14,5 @@ MAX_MATERIALIZE=1000
 ANA_OUT=/eos/experiment/ship/user/jaweiss/newMuonDIS/Production/TRY2026_2018_SBTss/production/analysis
 # SBT = steel support only (no LiSc): analysis with --steel, variants without SBT veto and cutSBTDISiny
 STEEL=1
+# analysis split: every variant in ANA_PARTS jobs (testmatch), then a merge job per variant, as one DAG (one job ~7-10 days)
+ANA_PARTS=10

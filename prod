@@ -24,7 +24,7 @@ load_config() {
     NAME=$1
     PROD_DIR=$ROOT/$NAME
     [ -f "$PROD_DIR/config.sh" ] || die "unknown production '$NAME', available: $(productions | tr '\n' ' ')"
-    unset INPUT_SELECT INPUT_EXCLUDE CHUNK EVENTS ANA_OUT MAX_MATERIALIZE STEEL  # optional settings, must not leak from the previous production in status
+    unset INPUT_SELECT INPUT_EXCLUDE CHUNK EVENTS ANA_OUT MAX_MATERIALIZE STEEL ANA_PARTS  # optional settings, must not leak from the previous production in status
     # shellcheck source=/dev/null
     source "$PROD_DIR/config.sh"
     BATCH=newMuonDIS_$NAME
@@ -244,6 +244,11 @@ cmd_ana() {
     local vars=(PIPELINE="$PIPELINE" PROD_DIR="$PROD_DIR" FAIRSHIP="$FAIRSHIP" SCRIPT="$ANA_SCRIPT" FILELIST="$filelist"
         OUTDIR="$ANA_OUT" TAG="${NAME}_" BATCH="$ANA_BATCH" VARIANTS="$variants")
     [ "$TEST" = true ] && vars+=(EXTRA="--test")
+    # ANA_PARTS in config.sh (not with --test): every variant in ANA_PARTS jobs, then one merge job, as a DAG
+    if [ -n "${ANA_PARTS:-}" ] && [ "$TEST" != true ]; then
+        ana_dag "$filelist" "$variants" "$channels" "$total" "$missing" "${vars[@]}"
+        return
+    fi
     if [ "$DRY_RUN" = true ]; then
         echo "--- dry run, file list: $(head -1 "$filelist") ..."
         condor_submit -dry-run - "$PIPELINE/ana.sub" "${vars[@]}" 2> /dev/null \
@@ -260,6 +265,49 @@ cmd_ana() {
         "$(tr ' ' , <<< "$channels")" "$((total - missing))" "$(basename "$filelist")" "$TEST" "$BRANCH" \
         "$(git -C "$FAIRSHIP" rev-parse --short HEAD)" "$(md5sum < "$ANA_SCRIPT" | cut -c1-8)" >> "$PROD_DIR/submissions.log"
     echo "Output: $ANA_OUT/${NAME}_cut_.../ (one folder per variant)   Progress: ./prod status"
+}
+
+ana_dag() {  # <filelist> <variants> <channels> <total> <missing> <submit vars...>: split analysis, see ANA_PARTS
+    local filelist=$1 variants=$2 channels=$3 total=$4 missing=$5
+    shift 5
+    local stamp=${filelist##*/filelist_}
+    stamp=${stamp%.txt}
+    local dag=$PROD_DIR/logs/ana/ana_$stamp.dag common='' v c o i k=0
+    for v in "$@"; do [[ $v == VARIANTS=* ]] || common+=" ${v%%=*}=\"${v#*=}\""; done  # VARIANTS is per node
+    : > "$dag"
+    while IFS=, read -r c o; do
+        o=${o# }
+        local pv=${variants%.txt}_$k.txt mv=${variants%.txt}_${k}_merge.txt
+        : > "$pv"
+        for ((i = 0; i < ANA_PARTS; i++)); do printf '%s, %s, --nparts %s --part %s\n' "$c" "$o" "$ANA_PARTS" "$i" >> "$pv"; done
+        printf '%s, %s, --nparts %s --merge\n' "$c" "$o" "$ANA_PARTS" > "$mv"
+        # parts: ~$((4350 / ANA_PARTS)) sim files of ~3 min each for SBTss, more than the 24 h of tomorrow
+        printf 'JOB ana%s %s\nVARS ana%s%s VARIANTS="%s" LOGID="%s_%s" FLAVOUR="testmatch"\n' "$k" "$PIPELINE/ana.sub" "$k" "$common" "$pv" "$stamp" "$k" >> "$dag"
+        printf 'JOB merge%s %s\nVARS merge%s%s VARIANTS="%s" LOGID="%s_%s_merge"\n' "$k" "$PIPELINE/ana.sub" "$k" "$common" "$mv" "$stamp" "$k" >> "$dag"
+        printf 'PARENT ana%s CHILD merge%s\n' "$k" "$k" >> "$dag"
+        k=$((k + 1))
+    done < "$variants"
+    echo "DAG: $k variants x $ANA_PARTS parts (flavour testmatch), then one merge job per variant: $dag"
+
+    if [ "$DRY_RUN" = true ]; then
+        echo "--- dry run, first part job:"
+        condor_submit -dry-run - "$PIPELINE/ana.sub" "$@" VARIANTS="${variants%.txt}_0.txt" LOGID="${stamp}_0" FLAVOUR=testmatch 2> /dev/null \
+            | grep -E '^(Arguments|Iwd|Out|JobFlavour|RequestMemory) ?=' | head -5 || true
+        echo "--- merge job:"
+        condor_submit -dry-run - "$PIPELINE/ana.sub" "$@" VARIANTS="${variants%.txt}_0_merge.txt" LOGID="${stamp}_0_merge" 2> /dev/null \
+            | grep -E '^(Arguments|JobFlavour) ?=' || true
+        rm -f "$filelist" "$variants" "${variants%.txt}"_* "$dag"
+        return
+    fi
+
+    local output
+    output=$(condor_submit_dag -batch-name "$ANA_BATCH" "$dag") || { echo "$output"; die "condor_submit_dag failed"; }
+    echo "$output"
+    # cluster= is the log id of this run: logs/ana/ana_<channel>_<stamp>_<variant>[_merge]_<process>.out
+    printf '%s  %-6s cluster=%-9s channels=%s files=%s list=%s test=false parts=%s  branch=%s commit=%s script=%s\n' "$(date '+%F %T')" ana "$stamp" \
+        "$(tr ' ' , <<< "$channels")" "$((total - missing))" "$(basename "$filelist")" "$ANA_PARTS" "$BRANCH" \
+        "$(git -C "$FAIRSHIP" rev-parse --short HEAD)" "$(md5sum < "$ANA_SCRIPT" | cut -c1-8)" >> "$PROD_DIR/submissions.log"
+    echo "Output: $ANA_OUT/${NAME}_cut_.../ (parts in .../parts/<i>/, merged by the DAG)   Progress: ./prod status"
 }
 
 failed_logs() {  # <step> <cluster>: finished logs of that cluster without SUCCESS
@@ -290,7 +338,7 @@ cmd_status() {
         last=$(grep '  ana ' "$PROD_DIR/submissions.log" 2> /dev/null | tail -1 || true)
         if [ -n "$last" ]; then
             echo "      last: $last"
-            cluster=$(grep -oP 'cluster=\K[0-9]+' <<< "$last")
+            cluster=$(grep -oP 'cluster=\K[0-9_]+' <<< "$last")
             failed=$(failed_logs ana "$cluster")
             [ "$failed" -eq 0 ] || echo "      $failed finished logs without SUCCESS: grep -L SUCCESS $NAME/logs/ana/ana_*_${cluster}_*.out"
         fi
