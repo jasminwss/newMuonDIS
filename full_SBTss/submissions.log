@@ -1,0 +1,4 @@
+2026-12-01 15:07:36  reco   cluster=13268087  mode=short jobs=5  branch=pr1540 commit=6d8e48575
+2026-12-01 21:25:31  reco   cluster=13270509  mode=full jobs=20527  branch=pr1540 commit=6d8e48575
+2026-12-06 13:06:24  ana    cluster=13297406  channels=partialreco,fullreco files=20532 list=filelist_20261206_130306.txt test=true  branch=pr1540 commit=6d8e48575 script=4412985f
+2026-12-08 15:05:42  ana    cluster=13303671  channels=partialreco,fullreco files=20532 list=filelist_20261208_150124.txt test=false  branch=pr1540 commit=6d8e48575 script=4412985f

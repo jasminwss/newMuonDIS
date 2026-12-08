@@ -24,7 +24,7 @@ load_config() {
     NAME=$1
     PROD_DIR=$ROOT/$NAME
     [ -f "$PROD_DIR/config.sh" ] || die "unknown production '$NAME', available: $(productions | tr '\n' ' ')"
-    unset INPUT_SELECT CHUNK EVENTS ANA_OUT  # optional settings, must not leak from the previous production in status
+    unset INPUT_SELECT INPUT_EXCLUDE CHUNK EVENTS ANA_OUT MAX_MATERIALIZE STEEL  # optional settings, must not leak from the previous production in status
     # shellcheck source=/dev/null
     source "$PROD_DIR/config.sh"
     BATCH=newMuonDIS_$NAME
@@ -33,10 +33,12 @@ load_config() {
     ANA_OUT=${ANA_OUT:-$EOS_BASE/analysis}
 }
 
-inputs() {  # input sim files, one per line; with INPUT_SELECT only those whose .json matches that jq filter
+inputs() {  # input sim files, one per line; with INPUT_SELECT only those whose .json matches that jq filter, without those matching the regex INPUT_EXCLUDE
     local f
     if [ -z "${INPUT_SELECT:-}" ]; then
-        for f in $INPUT_BASE/$INPUT_PATTERN; do echo "$f"; done
+        for f in $INPUT_BASE/$INPUT_PATTERN; do
+            [[ -n ${INPUT_EXCLUDE:-} && $f =~ $INPUT_EXCLUDE ]] || echo "$f"
+        done
         return
     fi
     local jsons=($INPUT_BASE/${INPUT_PATTERN%.root}.json)
@@ -51,8 +53,10 @@ units() {  # reco jobs as input,reco_file,first_event,n_events (0 = all): one pe
         base="$(outdir_of "$f")/$(basename "${f%.root}")"
         if [ -z "${CHUNK:-}" ]; then echo "$f,${base}_rec.root,0,0"; continue; fi
         # EVENTS in config.sh: event count for inputs without .json (unfiltered replay files)
-        n=${EVENTS:-$(jq -r '.filter.events_selected // empty' "${f%.root}.json" 2> /dev/null || true)}
-        [[ $n =~ ^[0-9]+$ ]] || { echo "ERROR: no event count (.filter.events_selected) in ${f%.root}.json" >&2; return 1; }
+        # .json next to the input, or (count_events.py with OUT_BASE, input folder not ours) next to the reco
+        local js="${f%.root}.json"; [ -f "$js" ] || js="${base}.json"
+        n=${EVENTS:-$(jq -r '.filter.events_selected // empty' "$js" 2> /dev/null || true)}
+        [[ $n =~ ^[0-9]+$ ]] || { echo "ERROR: no event count (.filter.events_selected) in $js" >&2; return 1; }
         for ((first = 0; first < n; first += CHUNK)); do
             printf '%s,%s_chunk%05d_rec.root,%d,%d\n' "$f" "$base" "$first" "$first" "$CHUNK"
         done
@@ -144,7 +148,7 @@ cmd_reco() {
     echo "$NAME: $total reco jobs${CHUNK:+ of $CHUNK events}, $done already done, submitting $n ($mode)"
     [ "$n" -gt 0 ] || { rm -f "$joblist"; return; }
 
-    local vars=(PIPELINE="$PIPELINE" PROD_DIR="$PROD_DIR" FAIRSHIP="$FAIRSHIP" BATCH="$BATCH" JOBLIST="$joblist")
+    local vars=(PIPELINE="$PIPELINE" PROD_DIR="$PROD_DIR" FAIRSHIP="$FAIRSHIP" BATCH="$BATCH" JOBLIST="$joblist" MAX_MATERIALIZE="${MAX_MATERIALIZE:-200}")
     if [ "$DRY_RUN" = true ]; then
         echo "--- dry run, first jobs:"
         head -3 "$joblist"
@@ -156,15 +160,16 @@ cmd_reco() {
 
     # create the output folders here, not in hundreds of jobs at once (mkdir race on EOS)
     cut -d, -f2 "$joblist" | xargs -n1 dirname | sort -u | xargs mkdir -p || echo "WARNING: could not create all output folders, the jobs will try themselves"
-    # the analysis needs sim and geo next to the reco files; reco.sh reads the input directly, so copy them here, once
+    # the analysis needs sim and geo next to the reco files; reco.sh reads the input directly, so symlink them here
+    # (copying would double the input on EOS, ~5 TB for full_SBTss)
     local d b src
     while read -r f; do
         d=$(outdir_of "$f")
         b=$(basename "$f")
         for src in "$f" "$(dirname "$f")/geo_${b#sim_}"; do  # replay outputs: sim_X.root comes with geo_X.root
-            [ -f "$d/$(basename "$src")" ] && continue
-            { cp "$src" "$d/$(basename "$src").part" && mv "$d/$(basename "$src").part" "$d/$(basename "$src")"; } \
-                || echo "WARNING: could not copy $src to $d, the analysis needs it there"
+            [ -e "$d/$(basename "$src")" ] && continue
+            ln -s "$src" "$d/$(basename "$src")" \
+                || echo "WARNING: could not link $src to $d, the analysis needs it there"
         done
     done < <(cut -d, -f1 "$joblist" | sort -u)
 
@@ -217,13 +222,16 @@ cmd_ana() {
     echo "$NAME: analysis of $((total - missing)) reco files${INPUT_SELECT:+ (inputs selected by .json: $INPUT_SELECT)}, channels: $channels"
 
     # one job per channel and variant: {no cut, cutSBTDIS 500, cutSBTDISiny} x {no veto, SBTVeto 45, 90}, partialreco also with --partial_IP_cut 250
+    # STEEL=1 (steel support, no LiSc): {no cut, cutSBTDIS 500} x --steel, no veto variants
     local variants=${filelist/filelist_/variants_} g v ip
+    local gs=('' '--cutSBTDIS 500' '--cutSBTDISiny') vs=('' '--SBTVeto 45' '--SBTVeto 90')
+    [ -z "${STEEL:-}" ] || { gs=('' '--cutSBTDIS 500'); vs=('--steel'); }
     : > "$variants"
     for c in $channels; do
         local ips=('')
         [ "$c" = partialreco ] && ips+=('--partial_IP_cut 250')
-        for g in '' '--cutSBTDIS 500' '--cutSBTDISiny'; do
-            for v in '' '--SBTVeto 45' '--SBTVeto 90'; do
+        for g in "${gs[@]}"; do
+            for v in "${vs[@]}"; do
                 for ip in "${ips[@]}"; do
                     # shellcheck disable=SC2086  # word splitting drops the empty parts
                     printf '%s, %s\n' "$c" "$(echo $g $v $ip)" >> "$variants"

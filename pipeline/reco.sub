@@ -25,6 +25,7 @@ requirements   = (OpSysAndVer =?= "AlmaLinux9") && (Machine =!= LastRemoteHost)
 +REQUIRED_OS   = "AlmaLinux9"
 
 # caps how many jobs run at once, so the AFS-hosted FairShip workspace is not hit by all jobs simultaneously
-max_materialize = 200
+# (MAX_MATERIALIZE in config.sh, default 200 set by prod)
+max_materialize = $(MAX_MATERIALIZE)
 
 queue infile,recfile,first,nev from $(JOBLIST)

@@ -56,6 +56,7 @@ parser.add_argument('--tag', dest='tag', action='store', default='', help='add a
 # does not work anymore because ip_cut is set by choosing the channel
 parser.add_argument('--channel', dest='channel', help='argument to choose between fullreco and partialreco (applies ip cut automatically)', default=None, action='store', required=True)
 parser.add_argument('--PID', dest='PID', help='Should be activated when PID selection should be applied', default=False, action='store_true', required=False) # argument to apply PID selection 
+parser.add_argument('--steel', dest='steel', help='SBT is only the steel support structure (no LiSc, e.g. TRY2026_2018_SBTss): steel regions, no SBT veto', default=False, action='store_true', required=False)
 parser.add_argument('--SBTVeto', dest='SBTVeto', help='argument to choose between threshhold 0, 45, 90 MeV', default=None, action='store', required=False)
 parser.add_argument('--dist2iWall', dest='dist2iWall', help='argument to choose from which distance to decay vessel inner wall (cm) vertices will be considerd (standard: 5cm)', default=None, action='store', required=False)
 parser.add_argument('--mass_cut', dest='mass_cut', help='Should be activated when a mass cut at 0.15 GeV should be applied', default=False, action='store_true', required=False) # argument to apply a mass cut > 0.15 GeV
@@ -69,6 +70,8 @@ sin2_cut.add_argument('--UBTdimension', dest='UBTdimension', help='Comma-separat
 
 
 options = parser.parse_args() # with that you can then access the arguments by options.argument[dest]
+if options.steel and options.SBTVeto:
+    parser.error('--SBTVeto makes no sense with --steel: the steel support has no active SBT')
 
 ana_part = 'muon'
 
@@ -99,6 +102,23 @@ set_regions(
     sbt_names={'LiSc', 'VetoInnerWall', 'VetoOuterWall', 'VetoLongitRib', 'vLongitRibY'},
     basename_map=lisc_region_map,
 )
+if options.steel:
+    # steel support only (veto.cxx of the support-structure branch, names as in MuonBackground/FS_26.10/dis-analysis-steel.py),
+    # non-SBT regions as above; VetoSteel* are the mother volumes, mapped too in case a vertex lands there
+    steel_region_map = {k: v for k, v in lisc_region_map.items() if v not in lisc_sbt_regions}
+    steel_region_map.update({
+        'SteelFrameSide': 'frame', 'SteelFrameTop': 'frame', 'SteelFrameBottom': 'frame', 'VetoSteelFrame': 'frame',
+        'SteelLongitBeam': 'longit_beam', 'VetoSteelLongitBeam': 'longit_beam',
+        'SteelCornerBeam': 'corner_beam', 'VetoSteelCornerBeam': 'corner_beam',
+    })
+    steel_sbt_regions = ['frame', 'longit_beam', 'corner_beam'] # balloon replaces the inner wall
+    set_regions(
+        labels=['helium', 'balloon'] + steel_sbt_regions + ['MS', 'UBT', 'stt1', 'cave', 'cavern'],
+        sbt_labels=steel_sbt_regions,
+        sbt_names={base for base, reg in steel_region_map.items() if reg in steel_sbt_regions},
+        basename_map=steel_region_map,
+    )
+    selection_steps[STEP_VETO] = 'no SBT veto (steel only)' # no active SBT, step always passes
 unclassified_DIS = Counter() # base names of DIS volumes that are in none of the regions
 
 if options.mass_cut:
@@ -245,6 +265,8 @@ partial_IP_cut = int(options.partial_IP_cut) if options.partial_IP_cut else None
 
 options_tag = ''
 options_tag += 'cut_'
+if options.steel:
+    options_tag += 'steel_'
 if options.single:
     options_tag += 'single_tracks_'
 if UBTdimension:
@@ -1012,7 +1034,8 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
             track_index_first,track_index_last = selected_candidate.GetDaughter(0),selected_candidate.GetDaughter(1)
             #print("Track indices of the two daughter tracks:", track_index_first, track_index_last)
 
-            for tr in [track_index_first,track_index_last]:
+            # --steel: no active SBT, nothing to extrapolate to (bestHits stays empty, step passes)
+            for tr in ([] if options.steel else [track_index_first,track_index_last]):
                 bestHit,xs_, ys_, zs_= extrapolateTrackToSBT(event,tr)
                 xs.append(xs_)
                 ys.append(ys_)
