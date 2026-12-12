@@ -114,11 +114,14 @@ if options.steel:
     # non-SBT regions as above; VetoSteel* are the mother volumes, mapped too in case a vertex lands there
     steel_region_map = {k: v for k, v in lisc_region_map.items() if v not in lisc_sbt_regions}
     steel_region_map.update({
-        'SteelFrameSide': 'frame', 'SteelFrameTop': 'frame', 'SteelFrameBottom': 'frame', 'VetoSteelFrame': 'frame',
+        # SteelFrameSide_Fkk_R/L -> SteelFrameSideR/L, see normalise_basename
+        'SteelFrameSideL': 'frame_left', 'SteelFrameSideR': 'frame_right',
+        'SteelFrameTop': 'frame_top', 'SteelFrameBottom': 'frame_bottom',
         'SteelLongitBeam': 'longit_beam', 'VetoSteelLongitBeam': 'longit_beam',
         'SteelCornerBeam': 'corner_beam', 'VetoSteelCornerBeam': 'corner_beam',
     })
-    steel_sbt_regions = ['frame', 'longit_beam', 'corner_beam'] # balloon replaces the inner wall
+    steel_sbt_regions = ['frame_top', 'frame_bottom', 'frame_left', 'frame_right',
+                         'longit_beam', 'corner_beam'] # balloon replaces the inner wall
     set_regions(
         labels=['helium', 'balloon'] + steel_sbt_regions + ['MS', 'UBT', 'stt1', 'cave', 'cavern'],
         sbt_labels=steel_sbt_regions,
@@ -126,6 +129,7 @@ if options.steel:
         basename_map=steel_region_map,
     )
     selection_steps[STEP_VETO] = 'no SBT veto (steel only)' # no active SBT, step always passes
+selection_steps[9] = 'exactly 1 candidate passes steps 2-8'  # others may drop out earlier
 unclassified_DIS = Counter() # base names of DIS volumes that are in none of the regions
 
 if options.mass_cut:
@@ -142,6 +146,8 @@ if options.mass_cut:
 MATERIAL_ORDER = ['MS', 'UBT', 'SBTsens', 'SBTfr', 'SSTsens', 'SSTfr', 'HE', 'AIR', 'HeBalloon', 'REST']  # MuDISDefs.h
 mat_counts = defaultdict(lambda: [0.0] * len(selection_steps))
 mat_counts_raw = defaultdict(lambda: [0] * len(selection_steps))
+mat_soft_counts = defaultdict(lambda: [0.0] * len(selection_steps))  # soft table of SelMat.txt, see soft_counts
+mat_soft_counts_raw = defaultdict(lambda: [0] * len(selection_steps))
 mat_not_in_region = Counter()  # material of DIS events that are in none of our regions (so in no cutflow)
 _cur_material = None  # muDIS_material of the current event, set in main_analysis
 
@@ -153,15 +159,38 @@ def update_selection_rawcounts(region_label, step_index):
     selectionsteps.update_selection_rawcounts(region_label, step_index)
     mat_counts_raw[_cur_material][step_index] += 1
 
+# soft events: only candidates with both tracks from soft particles of the muon (soft weight), added as a second
+# table below the DIS table in Sel.txt/SelRaw.txt; the DIS table (counts/counts_raw) only counts the other candidates
+soft_counts = defaultdict(lambda: [0.0] * len(selection_steps))
+soft_counts_raw = defaultdict(lambda: [0] * len(selection_steps))
+
+def persist_soft_tables(outfile_base):
+    n = len(selection_steps)
+    note = ("\nSoft events: only candidates whose two tracks both come from soft particles of the muon (not from the DIS),\n"
+            "weight w_mu * SUMW_TOT/SUMW_SAMPLES * n_spill (no sigma). The table above only counts the other candidates\n"
+            "(dis/unmatched) with the DIS weight. An event counts in a step if one candidate of that kind passes it and all\n"
+            "steps before, so it can be in both tables. Step 0 has no candidates, so it is empty here.\n")
+    for fname, table in (('Sel.txt', soft_counts), ('SelRaw.txt', soft_counts_raw)):
+        rows = [[r] + [f"{v:.6g}" for v in table.get(r, [0] * n)] for r in region_labels]
+        rows.append(['SBT(sum)'] + [f"{sum(table.get(r, [0] * n)[i] for r in selectionsteps.sbt_regions):.6g}" for i in range(n)])
+        with open(outfile_base + fname, 'a') as out:
+            out.write(note + tabulate(rows, headers=['region'] + selection_steps, tablefmt='grid') + '\n')
+
 def persist_material_tables(outfile_base):
     mats = [m for m in MATERIAL_ORDER if m in mat_counts_raw] + sorted(set(mat_counts_raw) - set(MATERIAL_ORDER))
     note = (f"\nNot in the table: DIS events whose vertex volume is in none of our regions (muDIS_material: n): {dict(mat_not_in_region)}\n"
             if mat_not_in_region else '')
-    for name, table, fmt in (('SelMat.txt', mat_counts, '{:.6g}'), ('SelRawMat.txt', mat_counts_raw, '{}')):
-        rows = [[m] + [fmt.format(v) for v in table[m]] for m in mats]
-        rows.append(['sum'] + [fmt.format(sum(table[m][i] for m in mats)) for i in range(len(selection_steps))])
+    soft_mats = [m for m in MATERIAL_ORDER if m in mat_soft_counts_raw] + sorted(set(mat_soft_counts_raw) - set(MATERIAL_ORDER))
+    soft_note = "\nSoft events (as the soft table in Sel.txt): only soft-soft candidates, soft weight, step 0 empty.\n"
+    for name, table, soft, fmt in (('SelMat.txt', mat_counts, mat_soft_counts, '{:.6g}'),
+                                   ('SelRawMat.txt', mat_counts_raw, mat_soft_counts_raw, '{}')):
+        text = ''
+        for t, ms in ((table, mats), (soft, soft_mats)):
+            rows = [[m] + [fmt.format(v) for v in t[m]] for m in ms]
+            rows.append(['sum'] + [fmt.format(sum(t[m][i] for m in ms)) for i in range(len(selection_steps))])
+            text += (soft_note if t is soft else '') + tabulate(rows, headers=['muDIS_material'] + selection_steps, tablefmt='grid') + '\n'
         with open(outfile_base + name, 'w') as out:
-            out.write(tabulate(rows, headers=['muDIS_material'] + selection_steps, tablefmt='grid') + '\n' + note)
+            out.write(text + note)
         print(f"Selection counts per muDIS_material to {outfile_base + name}")
 
 # One table per cut step, rows muDIS_material, events and candidates (pairs) counted separately -> StepTables.txt
@@ -407,6 +436,31 @@ ut.bookHist(h, f'z-IS-SBT-after-cuts', f'z-distribution of vertices in SBT after
 # vertexing efficiency (vertexeff.py) left out here: it still reads GenFit FitTracks and would abort ACTS events
 
 
+
+# --steel: vertex x, y, z (1D) and xyz (3D) per DIS region and for all, truth (DIS vertex) and reco (candidate
+# vertex), for all vertices ('all') and after the last applied cut ('cut'); filled in fill_vtx
+VTX_KINDS = {'truth': 'DIS vertex (truth)', 'reco': 'candidate vertex (reco)'}
+VTX_STAGES = {'all': 'all', 'cut': 'after the last cut'}
+VTX_RANGE = {'x': (-400, 400), 'y': (-500, 500), 'z': (3000, 9000)}
+if options.steel:
+    for kind, kind_t in VTX_KINDS.items():
+        for stage, stage_t in VTX_STAGES.items():
+            for item in item_list:
+                k = f'vtx_{kind}_{stage}_{item}'
+                for c, (lo, hi) in VTX_RANGE.items():
+                    ut.bookHist(h, f'{k}_{c}', f'{kind_t}, {stage_t} - DIS in {item}; {c} [cm]; weighted', 200, lo, hi)
+                    keylist_hist.append(f'{k}_{c}')
+                ut.bookHist(h, f'{k}_xyz', f'{kind_t}, {stage_t} - DIS in {item}; x [cm]; y [cm]; z [cm]',
+                            60, *VTX_RANGE['x'], 60, *VTX_RANGE['y'], 60, *VTX_RANGE['z'])
+
+def fill_vtx(kind, stage, region, v, w):
+    """v = (x, y, z); fills the 'all' histograms and those of the DIS region (no region -> only 'all')."""
+    for item in {'all', region} - {None}:
+        k = f'vtx_{kind}_{stage}_{item}'
+        h[f'{k}_x'].Fill(v[0], w)
+        h[f'{k}_y'].Fill(v[1], w)
+        h[f'{k}_z'].Fill(v[2], w)
+        h[f'{k}_xyz'].Fill(v[0], v[1], v[2], w)
 
 keylist_hist.append('Massdistr_at_UBT_helium_inside')
 keylist_hist.append('Massdistr_at_UBT_helium_outside')
@@ -654,11 +708,14 @@ def dis_region_basename(event, sgeo):
                             dis_track(event).GetStartZ())
     if not node:
             return None
-    return normalise_basename(node.GetName().split("_")[0])
+    return normalise_basename(node.GetName())
 
 
-def normalise_basename(base):
-    """Volume base name -> key of lisc_region_map (one rule set for dis_region_basename and main_analysis)."""
+def normalise_basename(name):
+    """Volume name -> key of lisc_region_map / steel_region_map (one rule set for dis_region_basename and main_analysis)."""
+    base = name.split("_")[0]
+    if base == 'SteelFrameSide':  # SteelFrameSide_Fkk_R / _L: keep the side
+        return base + name[-1]
     if base == 'decay':  # helium volume is 'decay_medium' in FairShip >= 26.x (was 'DecayVacuum')
         return 'DecayVacuum'
     if base[:4] == 'LiSc':
@@ -948,7 +1005,7 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
     
     # ---------- material of scattering point ----------#
     origin_node = sgeo.FindNode(dis_track(event).GetStartX(),dis_track(event).GetStartY(),dis_track(event).GetStartZ()).GetName()
-    baseName = normalise_basename(origin_node.split("_")[0])
+    baseName = normalise_basename(origin_node)
 
     region_label = region_label_from_basename(baseName)
     global _cur_material, _cur_muon
@@ -983,15 +1040,27 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
 
     # ---------- apply cuts (step list and indices: selectionsteps_newmudis.py) ----------#
     if region_label:
+        w_dis = weight  # weight is overwritten with the selected candidate's weight after step 9
         def count(step, cands=()):
-            """cands: (weight, pid class, origin) of the candidates passing this step; the event gets the
-            DIS weight if one of them is not soft-soft (or there are none), else the soft weight."""
-            w = weight if not cands or any(o != 'soft' for _, _, o in cands) else w_soft
-            update_selection_counts(region_label, step, w)
-            update_selection_rawcounts(region_label, step)
-            record_step(step, cands, w)
+            """cands: (weight, pid class, origin) of the candidates passing this step. Sel/SelRaw: DIS table if one
+            of them is not soft-soft (or there are none, step 0), soft table if one is soft-soft. StepTables: one
+            entry, with the DIS weight unless all of them are soft-soft."""
+            dis = not cands or any(o != 'soft' for _, _, o in cands)
+            if dis:
+                update_selection_counts(region_label, step, w_dis)
+                update_selection_rawcounts(region_label, step)
+            if any(o == 'soft' for _, _, o in cands):
+                soft_counts[region_label][step] += w_soft
+                soft_counts_raw[region_label][step] += 1
+                mat_soft_counts[_cur_material][step] += w_soft
+                mat_soft_counts_raw[_cur_material][step] += 1
+            record_step(step, cands, w_dis if dis else w_soft)
 
         count(0)  # DIS in region
+        d = dis_track(event)
+        truth_vtx = (d.GetStartX(), d.GetStartY(), d.GetStartZ())
+        if options.steel:
+            fill_vtx('truth', 'all', region_label, truth_vtx, weight)
         selected_candidate = selected_vtx = selected_mom = None
         pid_satisfied = False
         if len(event.Particles) > 0:
@@ -1004,6 +1073,8 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                 infos.append((w_soft if orig == 'soft' else weight, pid, orig))
                 n_passed, vtx = candidate_cuts_passed(event, part, sgeo, ShipGeo)
                 n_pass.append(n_passed)
+                if options.steel:
+                    fill_vtx('reco', 'all', region_label, (vtx.X(), vtx.Y(), vtx.Z()), infos[-1][0])
                 if n_passed >= 4:  # reached the fiducial cut: distance to inner wall vs z vertex
                     h['Dist2WallvsVtx_z'].Fill(dis_track(event).GetStartZ(), dist2InnerWall(vtx, sgeo))
             count(1, infos)  # has reco candidate
@@ -1011,11 +1082,12 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
             for step in range(2, 2 + max(n_pass)):
                 count(step, [i for i, n in zip(infos, n_pass) if n >= step - 1])
 
-            if max(n_pass) == N_CANDIDATE_CUTS and len(event.Particles) == 1:
-                sel_info = [infos[0]]
-                weight = infos[0][0]  # from here on only this candidate: histograms get its weight
-                count(9, sel_info)  # exactly 1 reco candidate, and it passed all cuts above
-                selected_candidate = event.Particles[0]
+            if n_pass.count(N_CANDIDATE_CUTS) == 1:
+                i_sel = n_pass.index(N_CANDIDATE_CUTS)
+                sel_info = [infos[i_sel]]
+                weight = infos[i_sel][0]  # from here on only this candidate: histograms get its weight
+                count(9, sel_info)  # exactly 1 candidate passed steps 2-8 (others may have dropped out earlier)
+                selected_candidate = event.Particles[i_sel]
                 selected_vtx = ROOT.TVector3()
                 selected_candidate.GetVertex(selected_vtx)
                 selected_mom = ROOT.TLorentzVector()
@@ -1073,6 +1145,9 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                 if options.mass_cut and selected_mom.M()<= 0.15:
                     pass  # veto triggered, do not count
                 else:
+                    if options.steel:  # passed the last applied cut (veto, or mass cut if on)
+                        fill_vtx('truth', 'cut', region_label, truth_vtx, weight)
+                        fill_vtx('reco', 'cut', region_label, (selected_vtx.X(), selected_vtx.Y(), selected_vtx.Z()), weight)
                     if options.mass_cut:
                         count(STEP_VETO + 1, sel_info)  # potential mass cut passed
                     else:
@@ -1122,6 +1197,8 @@ def dump_state(path, n_files, exception_issues):
         'SUMW_SAMPLES': SUMW_SAMPLES, 'n_files': n_files,
         'counts': counts, 'counts_raw': counts_raw,
         'mat_counts': dict(mat_counts), 'mat_counts_raw': dict(mat_counts_raw),  # defaultdict(lambda) does not pickle
+        'soft_counts': dict(soft_counts), 'soft_counts_raw': dict(soft_counts_raw),
+        'mat_soft_counts': dict(mat_soft_counts), 'mat_soft_counts_raw': dict(mat_soft_counts_raw),
         'mat_not_in_region': mat_not_in_region, 'step_tab': step_tab,
         'xy': {name: dict(getattr(selectionsteps, name)) for name in XY_DICTS},
         'mu_origin_counts': mu_origin_counts, 'event_log_lines': event_log_lines, 'xyz_groups': xyz_groups,
@@ -1152,7 +1229,9 @@ def merge_parts(base):
         if s['SUMW_SAMPLES'] != SUMW_SAMPLES:  # all parts must be weighted with the SUMW of all files
             raise RuntimeError(f"{d}: SUMW_SAMPLES {s['SUMW_SAMPLES']} != {SUMW_SAMPLES} of part 0")
         n_files += s['n_files']
-        for table, key in ((counts, 'counts'), (counts_raw, 'counts_raw'), (mat_counts, 'mat_counts'), (mat_counts_raw, 'mat_counts_raw')):
+        for table, key in ((counts, 'counts'), (counts_raw, 'counts_raw'), (mat_counts, 'mat_counts'), (mat_counts_raw, 'mat_counts_raw'),
+                           (soft_counts, 'soft_counts'), (soft_counts_raw, 'soft_counts_raw'),
+                           (mat_soft_counts, 'mat_soft_counts'), (mat_soft_counts_raw, 'mat_soft_counts_raw')):
             _add_rows(table, s[key])
         for acc, key in ((mat_not_in_region, 'mat_not_in_region'), (xsec_source, 'xsec_source'), (unclassified_DIS, 'unclassified_DIS')):
             acc.update(s[key])
@@ -1346,6 +1425,7 @@ def Main_function():
     persist_mu_origin_counts(output_base)
     persist_SBT_stats(output_base)
     persist_selection_rawtable(output_base)
+    persist_soft_tables(output_base)  # after Sel.txt/SelRaw.txt: appended below the DIS table
     persist_material_tables(output_base)
     persist_step_tables(output_base)
     ut.writeHists(h, output_base + 'plots.root')
