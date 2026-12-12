@@ -279,8 +279,8 @@ ana_dag() {  # <filelist> <variants> <channels> <total> <missing> <submit vars..
         o=${o# }
         local pv=${variants%.txt}_$k.txt mv=${variants%.txt}_${k}_merge.txt
         : > "$pv"
-        for ((i = 0; i < ANA_PARTS; i++)); do printf '%s, %s, --nparts %s --part %s\n' "$c" "$o" "$ANA_PARTS" "$i" >> "$pv"; done
-        printf '%s, %s, --nparts %s --merge\n' "$c" "$o" "$ANA_PARTS" > "$mv"
+        for ((i = 0; i < ANA_PARTS; i++)); do printf '%s, %s --nparts %s --part %s\n' "$c" "$o" "$ANA_PARTS" "$i" >> "$pv"; done
+        printf '%s, %s --nparts %s --merge\n' "$c" "$o" "$ANA_PARTS" > "$mv"
         # parts: ~$((4350 / ANA_PARTS)) sim files of ~3 min each for SBTss, more than the 24 h of tomorrow
         printf 'JOB ana%s %s\nVARS ana%s%s VARIANTS="%s" LOGID="%s_%s" FLAVOUR="testmatch"\n' "$k" "$PIPELINE/ana.sub" "$k" "$common" "$pv" "$stamp" "$k" >> "$dag"
         printf 'JOB merge%s %s\nVARS merge%s%s VARIANTS="%s" LOGID="%s_%s_merge"\n' "$k" "$PIPELINE/ana.sub" "$k" "$common" "$mv" "$stamp" "$k" >> "$dag"

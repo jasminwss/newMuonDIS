@@ -1,5 +1,5 @@
 # Filled in by ../prod: PIPELINE, PROD_DIR, FAIRSHIP, SCRIPT, FILELIST, OUTDIR, TAG, BATCH, VARIANTS, EXTRA (optional)
-# VARIANTS: file with one job per line, "<channel>, <script options>[, <part options>]" (part options: --nparts N --part i / --merge)
+# VARIANTS: file with one job per line, "<channel>, <script options> [<part options>]" (part options: --nparts N --part i / --merge); no comma between options
 # LOGID names the log files (default: the cluster), FLAVOUR the job flavour (default tomorrow); both set by the DAG of a split analysis
 if !defined LOGID
     LOGID = $(Cluster)
