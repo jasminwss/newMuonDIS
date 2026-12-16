@@ -715,7 +715,7 @@ def normalise_basename(name):
     """Volume name -> key of lisc_region_map / steel_region_map (one rule set for dis_region_basename and main_analysis)."""
     base = name.split("_")[0]
     if base == 'SteelFrameSide':  # SteelFrameSide_Fkk_R / _L: keep the side
-        return base + name[-1]
+        return base + name.split("_")[2]
     if base == 'decay':  # helium volume is 'decay_medium' in FairShip >= 26.x (was 'DecayVacuum')
         return 'DecayVacuum'
     if base[:4] == 'LiSc':
@@ -1156,7 +1156,6 @@ def main_analysis(event, sgeo, ShipGeo, rescale_fn=None, eventNr=None, counts=No
                         d2 = selected_candidate.GetDaughter(1)
                         pdg1 = mother_pdg_from_fittrack(event, d1)
                         pdg2 = mother_pdg_from_fittrack(event, d2)
-                        mu_origin_counts.append((region_label, pdg1, pdg2, selected_mom.M()))
                         mu_origin_counts.append((region_label, pdg1, pdg2, selected_mom.M()))
                         if baseName in sbt_region_names:
                             h['z-IS-SBT-after-cuts'].Fill(dis_track(event).GetStartZ(), weight)
