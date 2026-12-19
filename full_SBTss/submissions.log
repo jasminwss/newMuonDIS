@@ -5,3 +5,5 @@
 2026-12-08 17:23:11  ana    cluster=20261208_171908 channels=partialreco,fullreco files=20532 list=filelist_20261208_171908.txt test=false parts=10  branch=pr1540 commit=6d8e48575 script=4fc55958
 2026-12-11 14:57:29  ana    cluster=13334392  channels=partialreco,fullreco files=20532 list=filelist_20261211_145226.txt test=true  branch=pr1540 commit=6d8e48575 script=b9010196
 2026-12-12 13:26:33  ana    cluster=20261212_132300 channels=partialreco,fullreco files=20532 list=filelist_20261212_132300.txt test=false parts=10  branch=pr1540 commit=6d8e48575 script=b9010196
+2026-12-15 20:23:13  ana    cluster=13365523  channels=partialreco,fullreco files=20532 list=filelist_20261215_202009.txt test=true  branch=pr1540 commit=6d8e48575 script=89b6c670
+2026-12-16 10:32:33  ana    cluster=20261216_102912 channels=partialreco,fullreco files=20532 list=filelist_20261216_102912.txt test=false parts=10  branch=pr1540 commit=6d8e48575 script=8560f7c7
