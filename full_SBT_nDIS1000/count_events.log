@@ -1,6 +1,16 @@
-417 replay files, .json to /eos/experiment/ship/user/jaweiss/newMuonDIS/Production/TRY2026_2018_fullSBT_nDIS1000/261125/production/disreplay_gen
+1900 replay files, .json to /eos/experiment/ship/user/jaweiss/newMuonDIS/Production/TRY2026_2018_fullSBT_nDIS1000/261125/production/disreplay_gen
 ... 100 written
 ... 200 written
 ... 300 written
 ... 400 written
-written 417 (events 10238000), already there 0, failed 0
+... 500 written
+... 600 written
+... 700 written
+... 800 written
+... 900 written
+... 1000 written
+... 1100 written
+... 1200 written
+... 1300 written
+... 1400 written
+written 1483 (events 40041000), already there 417, failed 0
